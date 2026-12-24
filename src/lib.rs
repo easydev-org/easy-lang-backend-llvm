@@ -305,11 +305,12 @@ mod tests {
         let mut pb = ProgramBuilder::new();
         pb.add(m.finish());
         pb.add(g2.finish());
-        let p = pb.build().unwrap();
-        let mut mir = easy_lang_mir::lower_program(&p).expect("lower default-arg program");
-        let mut dflts = alloc::collections::BTreeMap::new();
-        dflts.insert(1u32, 5i64);
-        mir.default_args.insert(1u16, dflts);
+        let mut p = pb.build().unwrap();
+        // Declare the trailing default on the IR `Func` (as a frontend does: `int b = 5`); MIR
+        // lowering propagates it into `MProgram::default_args` (no hand-supplied metadata).
+        p.funcs[1].defaults = alloc::vec![None, Some(5)];
+        let mir = easy_lang_mir::lower_program(&p).expect("lower default-arg program");
+        assert_eq!(mir.default_args.get(&1).and_then(|m| m.get(&1)).copied(), Some(5), "MIR must propagate IR Func::defaults into default_args");
         let out = {
             let ir = crate::mir_llvm::compile_llvm(&mir).expect("llvm default args");
             let dir = format!("/tmp/ebllvm_defargs_{}", std::process::id());
@@ -323,6 +324,65 @@ mod tests {
             String::from_utf8_lossy(&o.stdout).into_owned()
         };
         assert_eq!(out.trim(), "7", "llvm default-argument call-site expansion");
+    }
+
+    #[test]
+    fn llvm_object_aggregate_fields_and_float_slot() {
+        // Object layout `[refcount][reserved][field0 @16]...` via `new_obj`/`obj_get`/`obj_set`,
+        // plus a float value stored in an object slot through the raw memory path (`mem_store_n`
+        // with the double's bit pattern) read back via `mem_load_n` and cast to double.
+        let mut f = FnBuilder::new("main", &[]);
+        let obj = f.new_obj(&["a", "b"]);
+        let one = f.const_i64(1);
+        let two = f.const_i64(2);
+        f.obj_set(obj, "a", one);
+        f.obj_set(obj, "b", two);
+        let ga = f.obj_get(obj, "a");
+        let gb = f.obj_get(obj, "b");
+        let sum = f.bin(BinOp::Add, ga, gb);
+        f.print(sum);
+        // Raw IEEE-754 float bits: store the double 2.5 via a `mem_store_n` word and read it
+        // back as a rounded integer through `mem_load_n` (bit pattern 0x4004000000000000).
+        let bits = f.const_i64(0x4004000000000000u64 as i64);
+        let cell = f.mem_alloc(8);
+        f.mem_store_n(cell, bits, 8);
+        let raw = f.mem_load_n(cell, 8);
+        let shifted = f.const_i64(52);
+        let exp = f.bin(BinOp::Shr, raw, shifted);
+        f.print(exp);
+        let z = f.const_i64(0);
+        f.ret(z);
+        let mut pb = ProgramBuilder::new();
+        pb.add(f.finish());
+        let p = pb.build().unwrap();
+        let out = run_via_clang(&p, "objfields");
+        assert_eq!(out.trim(), "3\n1024", "llvm object aggregate field access + raw bits");
+    }
+
+    #[test]
+    fn llvm_record_aggregate_fields() {
+        // MIR record layout (`NewRec` + `FieldGet`/`FieldSet`) is a self-describing block
+        // `[magic][meta_ptr][field0 @16][field1 @24]...`; the LLVM backend lowers it through its
+        // generic memory model (`Alloc`/`Gep`/`Load`/`Store`), reading and updating named fields.
+        let mut f = FnBuilder::new("main", &[]);
+        let a = f.const_i64(3);
+        let b = f.const_i64(4);
+        let rec = f.new_rec(&[("x", a), ("y", b)]);
+        let x = f.field_get(rec, "x");
+        let y = f.field_get(rec, "y");
+        let sum = f.bin(BinOp::Add, x, y);
+        f.print(sum);
+        let newy = f.const_i64(10);
+        let rec2 = f.field_set(rec, "y", newy);
+        let y2 = f.field_get(rec2, "y");
+        f.print(y2);
+        let z = f.const_i64(0);
+        f.ret(z);
+        let mut pb = ProgramBuilder::new();
+        pb.add(f.finish());
+        let p = pb.build().unwrap();
+        let out = run_via_clang(&p, "recfields");
+        assert_eq!(out.trim(), "7\n10", "llvm record aggregate field access/update");
     }
 
     #[test]
