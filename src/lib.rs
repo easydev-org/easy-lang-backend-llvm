@@ -699,6 +699,50 @@ mod tests {
     }
 
     #[test]
+    fn llvm_field_note_typed_sroa_access() {
+        // Field-level semantic type notes: a Load whose address register carries
+        // `field:P.y:double` is lowered through `%struct.P` at field 1 with a typed `load double`,
+        // even though the aggregate base is only a noted local register (`agg:P`), not a local
+        // allocation with Gep/Store patterns.
+        use easy_lang_mir::ir::*;
+        let types = alloc::vec![easy_lang_ir::TypeDef {
+            id: 0, name: String::from("P"), kind: easy_lang_ir::TypeKind::Struct,
+            base: None, ifaces: Vec::new(),
+            fields: alloc::vec![
+                (String::from("x"), easy_lang_ir::TyRef::Scalar(Ty::I64)),
+                (String::from("y"), easy_lang_ir::TyRef::Scalar(Ty::F64)),
+            ],
+            methods: Vec::new(), is_ref: true,
+        }];
+        let mut mainf = MFunc { name: String::from("main"), param_tys: Vec::new(), ret_ty: MTy::I64, regs: alloc::vec![MTy::I64; 6], blocks: Vec::new() };
+        // r1 = aggregate base (noted agg:P); r2 = field address (noted field:P.y:double);
+        // load from r2 -> r3 (i64 slot; fptosi of the double), print r3.
+        let insts = alloc::vec![
+            MInst::Load { dst: 3, ty: MTy::F64, addr: 2 },
+            MInst::Call { dst: None, callee: Callee::Runtime(Rt::PrintI64), args: alloc::vec![3] },
+            MInst::Const { dst: 4, ty: MTy::I64, val: 0 },
+        ];
+        mainf.blocks.push(MBlock { params: Vec::new(), insts, term: MTerm::Ret { val: 4 } });
+        let mut notes: alloc::collections::BTreeMap<u16, alloc::collections::BTreeMap<u32, String>> = alloc::collections::BTreeMap::new();
+        let mut mn = alloc::collections::BTreeMap::new();
+        mn.insert(1u32, String::from("agg:P"));
+        mn.insert(2u32, String::from("field:P.y:double"));
+        notes.insert(0u16, mn);
+        let prog = MProgram { funcs: alloc::vec![mainf], entry: 0, globals: Vec::new(), exports: Vec::new(), fields: alloc::vec![String::from("x"), String::from("y")], types, extern_sigs: alloc::collections::BTreeMap::new(), memory: easy_lang_ir::MemoryKind::default(), reg_notes: notes, mem_info: alloc::collections::BTreeMap::new(), default_args: alloc::collections::BTreeMap::new() };
+        let ir = crate::mir_llvm::compile_llvm(&prog).expect("llvm field note access");
+        assert!(ir.contains("getelementptr inbounds %struct.P, ptr %agg1, i32 0, i32 1"), "field note must select field 1 of %struct.P; IR:\n{}", ir);
+        assert!(ir.contains("load double, ptr %sfp"), "field note double type must load as double; IR:\n{}", ir);
+        assert!(ir.contains("%agg1 = alloca %struct.P"), "base register must get a %struct.P slot");
+        let dir = format!("/tmp/ebllvm_fieldnote_{}", std::process::id());
+        std::fs::create_dir_all(&dir).unwrap();
+        let ll = format!("{dir}/a.ll");
+        std::fs::write(&ll, &ir).unwrap();
+        let bin = format!("{dir}/a.out");
+        let c = std::process::Command::new("clang").args(["-O1", "-Wno-override-module", &ll, "-o", &bin]).output().unwrap();
+        assert!(c.status.success(), "clang failed on field-note IR: {}\n{}", String::from_utf8_lossy(&c.stderr), ir);
+    }
+
+    #[test]
     fn llvm_typed_aggregate_sroa_layout() {
         // Typed aggregate lowering driven by IR `p.types` metadata: a struct with i64 + double
         // fields is laid out as a native LLVM `%struct.P` and field access uses typed

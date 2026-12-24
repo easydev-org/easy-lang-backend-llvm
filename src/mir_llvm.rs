@@ -317,6 +317,53 @@ fn build_typed_plan(f: &MFunc, p: &MProgram, fi: usize) -> TypedPlan {
             }
         }
     }
+    // Field-level semantic type notes (`MProgram::reg_notes[fi][addr] = "field:<Type>.<field>[:<llvmty>]"`):
+    // a Load/Store whose address register carries such a note is lowered directly through the
+    // named `%struct.<Type>` layout (the field index and typed width come from the note/layout),
+    // even when the aggregate base is not a function-local allocation root. The base register
+    // (the Gep base, or the address register itself) gets an `%agg` slot if it does not have one.
+    if let Some(notes) = p.reg_notes.get(&(fi as u16)) {
+        for (bi, b) in f.blocks.iter().enumerate() {
+            for (ii, ins) in b.insts.iter().enumerate() {
+                let (addr, load, val) = match ins {
+                    MInst::Load { dst, addr, .. } => (*addr, true, *dst),
+                    MInst::Store { addr, val, .. } => (*addr, false, *val),
+                    _ => continue,
+                };
+                let Some(note) = notes.get(&(addr as u32)) else { continue };
+                let Some(rest) = note.strip_prefix("field:") else { continue };
+                let (tpath, ty_override) = match rest.split_once(':') { Some((a, t)) => (a, Some(String::from(t))), None => (rest, None) };
+                let Some((tname, fname)) = tpath.rsplit_once('.') else { continue };
+                let Some(lay) = layouts.get(tname) else { continue };
+                let Some((fidx, (fty, _off))) = lay.order.iter().enumerate().find(|(_, (n, _, _))| n == fname).map(|(i, x)| (i as u32, (x.1.clone(), x.2))) else { continue };
+                // Base register: the Gep base feeding this address, else the address register.
+                let mut base = addr;
+                for bb in &f.blocks {
+                    for gi in &bb.insts {
+                        if let MInst::Gep { dst, base: gb, .. } = gi { if *dst == addr { base = *gb; } }
+                    }
+                }
+                let mut root = plan.reg_root.get(&base).copied().unwrap_or(base);
+                // When the address register is a bare field pointer (no Gep), bind it to the
+                // function's `agg:<Type>`-noted register of the same type (the aggregate base).
+                if base == addr {
+                    if let Some((&areg, _)) = notes.iter().find(|(_, n)| n.as_str() == alloc::format!("agg:{}", tname)) {
+                        root = areg;
+                    }
+                }
+                plan.allocs.entry(root).or_insert_with(|| String::from(tname));
+                plan.reg_root.entry(base).or_insert(root);
+                plan.reg_root.entry(root).or_insert(root);
+                plan.accesses.insert((bi, ii), TypedAccess {
+                    raw: root, ty: String::from(tname), field: fidx,
+                    fty: ty_override.unwrap_or(fty),
+                    val: if load { Some(val) } else { None },
+                    store_val: if load { None } else { Some(val) },
+                    store_float_src: None,
+                });
+            }
+        }
+    }
     // Parameter aggregate types: a block-0 parameter register that is a recognised root.
     if let Some(b0) = f.blocks.first() {
         for (k, &pr) in b0.params.iter().enumerate() {
