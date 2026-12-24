@@ -49,41 +49,48 @@ struct AggLayout {
     ll_type: String,
     size: u32,
     /// field name -> (llvm type, byte offset)
-    fields: alloc::collections::BTreeMap<String, (&'static str, u32)>,
-    order: Vec<(String, &'static str, u32)>,
+    fields: alloc::collections::BTreeMap<String, (String, u32)>,
+    order: Vec<(String, String, u32)>,
 }
 
-fn aggregate_layouts(p: &MProgram) -> alloc::collections::BTreeMap<String, AggLayout> {
+fn ll_safe(name: &str) -> String {
+    name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect()
+}
+
+/// Nested named-type resolution: the inline layout of `td`'s fields, recursing into `TyRef::Named`
+/// fields (a nested aggregate is inlined by value, matching the runtime object/record layout where
+/// nested objects are pointer words; for the typed SROA view a nested named field is represented as
+/// a pointer to its own `%struct.<Nested>` type so both inline and linked aggregates stay typed).
+fn aggregate_layouts_rec(p: &MProgram, seen: &mut Vec<String>) -> alloc::collections::BTreeMap<String, AggLayout> {
     let mut out: alloc::collections::BTreeMap<String, AggLayout> = alloc::collections::BTreeMap::new();
     for td in &p.types {
+        if seen.iter().any(|s| s == &td.name) { continue; }
+        seen.push(td.name.clone());
         let mut off = 0u32;
         let mut fields = alloc::collections::BTreeMap::new();
         let mut order = Vec::new();
         let mut ll_fields = Vec::new();
         for (fname, fty) in &td.fields {
-            let ll: &'static str = match fty {
-                easy_lang_ir::TyRef::Scalar(easy_lang_ir::Ty::F64) | easy_lang_ir::TyRef::Scalar(easy_lang_ir::Ty::F32) => "double",
-                easy_lang_ir::TyRef::Scalar(easy_lang_ir::Ty::I8) => "i8",
-                easy_lang_ir::TyRef::Scalar(easy_lang_ir::Ty::I16) => "i16",
-                easy_lang_ir::TyRef::Scalar(easy_lang_ir::Ty::I32) => "i32",
-                easy_lang_ir::TyRef::Scalar(easy_lang_ir::Ty::Str) | easy_lang_ir::TyRef::Scalar(easy_lang_ir::Ty::Unit) | easy_lang_ir::TyRef::Scalar(_) => "i64",
+            let ll: String = match fty {
+                easy_lang_ir::TyRef::Scalar(easy_lang_ir::Ty::F64) | easy_lang_ir::TyRef::Scalar(easy_lang_ir::Ty::F32) => String::from("double"),
+                easy_lang_ir::TyRef::Scalar(easy_lang_ir::Ty::I8) => String::from("i8"),
+                easy_lang_ir::TyRef::Scalar(easy_lang_ir::Ty::I16) => String::from("i16"),
+                easy_lang_ir::TyRef::Scalar(easy_lang_ir::Ty::I32) => String::from("i32"),
+                easy_lang_ir::TyRef::Scalar(easy_lang_ir::Ty::Str) | easy_lang_ir::TyRef::Scalar(easy_lang_ir::Ty::Unit) | easy_lang_ir::TyRef::Scalar(_) => String::from("i64"),
                 easy_lang_ir::TyRef::Named(other_id) => {
+                    // Nested named aggregate: a pointer word to the nested aggregate's own typed
+                    // layout (`%struct.<Nested>*`) keeps the cross-function/nested reference typed.
                     if let Some(other) = p.types.iter().find(|t| t.id == *other_id) {
-                        // A nested aggregate field is represented inline as a fixed-size byte array
-                        // if its layout is known, otherwise as a pointer word.
-                        let nested_size = 8u32;
-                        let _ = nested_size;
-                        let _ = other;
-                    }
-                    "ptr"
+                        alloc::format!("%struct.{}*", ll_safe(&other.name))
+                    } else { String::from("ptr") }
                 }
-                _ => "i64",
+                _ => String::from("i64"),
             };
-            let (sz, align) = match ll { "i8" => (1u32, 1u32), "i16" => (2, 2), "i32" => (4, 4), "double" | "ptr" => (8, 8), _ => (8, 8) };
+            let (sz, align) = match ll.as_str() { "i8" => (1u32, 1u32), "i16" => (2, 2), "i32" => (4, 4), "double" | "ptr" => (8, 8), _ => (8, 8) };
             let aligned_off = (off + align - 1) & !(align - 1);
-            fields.insert(fname.clone(), (ll, aligned_off));
-            order.push((fname.clone(), ll, aligned_off));
-            ll_fields.push(String::from(ll));
+            fields.insert(fname.clone(), (ll.clone(), aligned_off));
+            order.push((fname.clone(), ll.clone(), aligned_off));
+            ll_fields.push(ll);
             off = aligned_off + sz;
         }
         let size = (off + 7) & !7;
@@ -91,6 +98,11 @@ fn aggregate_layouts(p: &MProgram) -> alloc::collections::BTreeMap<String, AggLa
         out.insert(td.name.clone(), AggLayout { ll_type, size: size.max(8), fields, order });
     }
     out
+}
+
+fn aggregate_layouts(p: &MProgram) -> alloc::collections::BTreeMap<String, AggLayout> {
+    let mut seen = Vec::new();
+    aggregate_layouts_rec(p, &mut seen)
 }
 
 /// A typed aggregate access discovered inside a MIR function: a load/store of a named field of a
@@ -105,7 +117,7 @@ struct TypedAccess {
     /// Field index (0-based within the struct).
     field: u32,
     /// LLVM field type (`i64`/`double`/`i32`/...).
-    fty: &'static str,
+    fty: String,
     /// `Some(dst)` for a load (destination register), `None` for a store.
     val: Option<VReg>,
     /// For a store: the value register being stored.
@@ -277,9 +289,9 @@ fn build_typed_plan(f: &MFunc, p: &MProgram) -> TypedPlan {
             plan.allocs.insert(*root, tname.clone());
             for (w, load, val, key) in accs {
                 let lay = &layouts[&tname];
-                let (fty, _off) = match lay.order.get(*w as usize) { Some((_, ty, off)) => (*ty, *off), None => continue };
+                let (fty, _off) = match lay.order.get(*w as usize) { Some((_, ty, off)) => (ty.clone(), *off), None => continue };
                 plan.accesses.insert(*key, TypedAccess {
-                    raw: *root, ty: tname.clone(), field: *w, fty,
+                    raw: *root, ty: tname.clone(), field: *w, fty: fty.clone(),
                     val: if *load { Some(*val) } else { None },
                     store_val: if *load { None } else { Some(*val) },
                     store_float_src: if !*load && fty == "double" { float_cast_src.get(val).copied() } else { None },
@@ -460,7 +472,7 @@ fn emit_typed_access(out: &mut String, plan: &TypedPlan, layouts: &alloc::collec
     let _ = (plan, f);
     let lay = match layouts.get(&acc.ty) { Some(l) => l, None => return };
     let safe: String = acc.ty.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
-    let fty = acc.fty;
+    let fty = acc.fty.as_str();
     out.push_str(&format!("  %sfp{i} = getelementptr inbounds %struct.{safe}, ptr %agg{root}, i32 0, i32 {field}\n", i = ii, root = acc.raw, field = acc.field));
     match acc.val {
         Some(dst) => {
@@ -476,7 +488,7 @@ fn emit_typed_access(out: &mut String, plan: &TypedPlan, layouts: &alloc::collec
             } else if fty == "i8" || fty == "i16" || fty == "i32" {
                 let (ext, _) = match fty { "i8" => ("sext i8", 8), "i16" => ("sext i16", 16), _ => ("sext i32", 32) };
                 out.push_str(&format!("  %sfl{i} = load {fty}, ptr %sfp{i}\n  %sfe{i} = {ext} %sfl{i} to i64\n  store i64 %sfe{i}, ptr %r{dst}\n", i = ii, fty = fty, ext = ext, dst = dst));
-            } else if fty == "ptr" {
+            } else if fty.ends_with('*') || fty == "ptr" {
                 out.push_str(&format!("  %sfl{i} = load ptr, ptr %sfp{i}\n  %sfi{i} = ptrtoint ptr %sfl{i} to i64\n  store i64 %sfi{i}, ptr %r{dst}\n", i = ii, dst = dst));
             } else {
                 out.push_str(&format!("  %sfl{i} = load {fty}, ptr %sfp{i}\n  store {fty} %sfl{i}, ptr %r{dst}\n", i = ii, fty = fty, dst = dst));
@@ -500,7 +512,7 @@ fn emit_typed_access(out: &mut String, plan: &TypedPlan, layouts: &alloc::collec
                     out.push_str(&format!("  store double {v}, ptr %sfp{i}\n", i = ii));
                 } else if fty == "i8" || fty == "i16" || fty == "i32" {
                     out.push_str(&format!("  %sft{i} = trunc i64 {v} to {fty}\n  store {fty} %sft{i}, ptr %sfp{i}\n", i = ii, fty = fty, v = v));
-                } else if fty == "ptr" {
+                } else if fty.ends_with('*') || fty == "ptr" {
                     out.push_str(&format!("  %sft{i} = inttoptr i64 {v} to ptr\n  store ptr %sft{i}, ptr %sfp{i}\n", i = ii, v = v));
                 } else {
                     out.push_str(&format!("  store {fty} {v}, ptr %sfp{i}\n", i = ii, fty = fty, v = v));
@@ -701,9 +713,13 @@ fn emit_inst(out: &mut String, f: &MFunc, p: &MProgram, ins: &MInst, ii: usize) 
                             if let Some(&dv) = dflts.get(&(k as u32)) {
                                 let want = tf.param_tys[k];
                                 if is_float(want) {
-                                    let d = f64::from_bits(dv as u64);
-                                    out.push_str(&format!("  %cad{} = fadd double {:?}, 0.0\n  store double %cad{}, ptr %r{}\n", k, d, k, tf.blocks.first().and_then(|b| b.params.get(k)).copied().unwrap_or(0)));
-                                    avs.push(format!("double {:?}", d));
+                                    // Frontends fold float defaults as their IEEE-754 bit pattern
+                                    // in the i64 word (`f64::to_bits`); literal integer defaults on
+                                    // a float parameter are also accepted (converted numerically).
+                                    let bits = dv as u64;
+                                    let d = f64::from_bits(bits);
+                                    let dval = if d.is_finite() || bits == 0 { d } else { dv as f64 };
+                                    avs.push(format!("double {:?}", dval));
                                 } else {
                                     let v = match want { MTy::I32 => (dv as i32) as i64, MTy::I16 => (dv as i16) as i64, MTy::I8 => (dv as i8) as i64, _ => dv };
                                     avs.push(format!("i64 {}", v));

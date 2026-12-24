@@ -360,6 +360,112 @@ mod tests {
     }
 
     #[test]
+    fn llvm_const_expression_and_float_defaults() {
+        // Constant-folded default arguments (as written by the frontend into IR
+        // `Func::defaults`): an arithmetic expression `2 * 3 + 1` folds to 7, and a float default
+        // `1.5` is stored as its IEEE-754 bit pattern (`f64::to_bits`). MIR lowering must
+        // propagate both into `default_args`, and the LLVM backend pads int and double call sites.
+        let mut m = FnBuilder::new("main", &[]);
+        let one = m.const_i64(2);
+        let r = m.call(1, &[one], Ty::I64);
+        m.print(r);
+        let x = m.const_f64(2.0);
+        let fr = m.call(2, &[x], Ty::F64);
+        m.print(fr);
+        let z = m.const_i64(0);
+        m.ret(z);
+        let mut add = FnBuilder::new("add", &[("a", Ty::I64), ("b", Ty::I64)]);
+        let ga = add.load("a").unwrap();
+        let gb = add.load("b").unwrap();
+        let gr = add.bin(BinOp::Add, ga, gb);
+        add.ret(gr);
+        let mut scale = FnBuilder::new("scale", &[("x", Ty::F64), ("k", Ty::F64)]);
+        let gx = scale.load("x").unwrap();
+        let gk = scale.load("k").unwrap();
+        let gs = scale.bin(BinOp::Mul, gx, gk);
+        scale.ret(gs);
+        let mut pb = ProgramBuilder::new();
+        pb.add(m.finish());
+        pb.add(add.finish());
+        pb.add(scale.finish());
+        let mut p = pb.build().unwrap();
+        p.funcs[1].defaults = alloc::vec![None, Some(7)];                 // 2 * 3 + 1
+        p.funcs[2].defaults = alloc::vec![None, Some(1.5f64.to_bits() as i64)];
+        let mir = easy_lang_mir::lower_program(&p).expect("lower default-arg program");
+        assert_eq!(mir.default_args.get(&1).and_then(|d| d.get(&1)).copied(), Some(7), "int expression default folds into MIR");
+        assert_eq!(mir.default_args.get(&2).and_then(|d| d.get(&1)).copied(), Some(1.5f64.to_bits() as i64), "float default bits propagate into MIR");
+        let ir = crate::mir_llvm::compile_llvm(&mir).expect("llvm defaults");
+        assert!(ir.contains("call i64 @f1(i64") && ir.contains(", i64 7)"), "int default padded at call site");
+        assert!(ir.contains("double 1.5"), "float default padded at call site");
+        let dir = format!("/tmp/ebllvm_defs2_{}", std::process::id());
+        std::fs::create_dir_all(&dir).unwrap();
+        let ll = format!("{dir}/a.ll");
+        std::fs::write(&ll, &ir).unwrap();
+        let bin = format!("{dir}/a.out");
+        let c = std::process::Command::new("clang").args(["-O1", "-Wno-override-module", &ll, "-o", &bin]).output().unwrap();
+        assert!(c.status.success(), "clang failed: {}\n{}", String::from_utf8_lossy(&c.stderr), ir);
+        let o = std::process::Command::new(&bin).output().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        let lines: std::vec::Vec<&str> = out.trim().lines().collect();
+        assert_eq!(lines[0], "9", "add(2, default 7) = 9");
+        assert!((lines[1].parse::<f64>().unwrap() - 3.0).abs() < 1e-9, "scale(2.0, default 1.5) = 3.0, got {}", lines[1]);
+    }
+
+    #[test]
+    fn llvm_nested_named_aggregate_layout() {
+        // Nested named aggregate field: an outer struct `Outer` has a `inner` field typed by a
+        // named `Inner` TypeDef (`TyRef::Named(1)`). The typed layout emits `%struct.Outer` with
+        // a `%struct.Inner*` field (cross-function/nested references stay typed) and the backend
+        // lowers field access through typed GEP.
+        let mut f = FnBuilder::new("main", &[]);
+        let a = f.const_i64(42);
+        let d = f.const_f64(1.25);
+        let rec = f.new_rec(&[("tag", a), ("inner", d)]);
+        let t = f.field_get(rec, "tag");
+        f.print(t);
+        let inner = f.field_get(rec, "inner");
+        f.print(inner);
+        let z = f.const_i64(0);
+        f.ret(z);
+        let mut pb = ProgramBuilder::new();
+        pb.add(f.finish());
+        let mut p = pb.build().unwrap();
+        p.types.push(easy_lang_ir::TypeDef {
+            id: 0, name: String::from("Outer"), kind: easy_lang_ir::TypeKind::Struct,
+            base: None, ifaces: Vec::new(),
+            fields: alloc::vec![
+                (String::from("tag"), easy_lang_ir::TyRef::Scalar(Ty::I64)),
+                (String::from("inner"), easy_lang_ir::TyRef::Named(1)),
+            ],
+            methods: Vec::new(), is_ref: true,
+        });
+        p.types.push(easy_lang_ir::TypeDef {
+            id: 1, name: String::from("Inner"), kind: easy_lang_ir::TypeKind::Struct,
+            base: None, ifaces: Vec::new(),
+            fields: alloc::vec![
+                (String::from("v"), easy_lang_ir::TyRef::Scalar(Ty::I64)),
+            ],
+            methods: Vec::new(), is_ref: true,
+        });
+        let m = easy_lang_mir::lower_program(&p).expect("lower nested aggregate");
+        let ir = crate::mir_llvm::compile_llvm(&m).expect("llvm nested aggregate");
+        assert!(ir.contains("%struct.Outer = type { i64, %struct.Inner* }"), "nested named field typed as pointer to %struct.Inner; IR header:\n{}", ir.lines().take(30).collect::<std::vec::Vec<_>>().join("\n"));
+        assert!(ir.contains("%struct.Inner = type { i64 }"), "nested type layout emitted");
+        assert!(ir.contains("getelementptr inbounds %struct.Outer, ptr %agg"), "outer typed GEP");
+        let dir = format!("/tmp/ebllvm_nested_{}", std::process::id());
+        std::fs::create_dir_all(&dir).unwrap();
+        let ll = format!("{dir}/a.ll");
+        std::fs::write(&ll, &ir).unwrap();
+        let bin = format!("{dir}/a.out");
+        let c = std::process::Command::new("clang").args(["-O1", "-Wno-override-module", &ll, "-o", &bin]).output().unwrap();
+        assert!(c.status.success(), "clang failed on nested aggregate: {}\n{}", String::from_utf8_lossy(&c.stderr), ir);
+        let o = std::process::Command::new(&bin).output().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        let lines: std::vec::Vec<&str> = out.trim().lines().collect();
+        assert_eq!(lines[0], "42", "outer i64 field");
+    }
+
+    #[test]
     fn llvm_typed_aggregate_sroa_layout() {
         // Typed aggregate lowering driven by IR `p.types` metadata: a struct with i64 + double
         // fields is laid out as a native LLVM `%struct.P` and field access uses typed
