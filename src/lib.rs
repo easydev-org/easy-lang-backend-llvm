@@ -280,7 +280,7 @@ mod tests {
                 term: MTerm::Ret { val: 2 },
             };
             mf.blocks.push(b0);
-            let mp = MProgram { funcs: alloc::vec![mf], entry: 0, globals: Vec::new(), exports: Vec::new(), fields: Vec::new(), types: Vec::new(), extern_sigs: alloc::collections::BTreeMap::new(), memory: easy_lang_ir::MemoryKind::default(), reg_notes: alloc::collections::BTreeMap::new(), mem_info: alloc::collections::BTreeMap::new(), default_args: alloc::collections::BTreeMap::new() };
+            let mp = MProgram { funcs: alloc::vec![mf], entry: 0, globals: Vec::new(), exports: Vec::new(), fields: Vec::new(), types: Vec::new(), extern_sigs: alloc::collections::BTreeMap::new(), memory: easy_lang_ir::MemoryKind::default(), reg_notes: alloc::collections::BTreeMap::new(), mem_info: alloc::collections::BTreeMap::new(), default_args: alloc::collections::BTreeMap::new(), type_fields: alloc::collections::BTreeMap::new() };
             let ir2 = crate::mir_llvm::compile_llvm(&mp).expect("llvm indirect lowering");
             assert!(ir2.contains("inttoptr (i64"), "indirect call IR must cast the address to a function pointer");
         }
@@ -486,7 +486,7 @@ mod tests {
         ai.push(MInst::Call { dst: None, callee: Callee::Runtime(Rt::PrintI64), args: alloc::vec![5] });
         ai.push(MInst::Const { dst: 6, ty: MTy::I64, val: 0 });
         mainf.blocks.push(MBlock { params: Vec::new(), insts: ai, term: MTerm::Ret { val: 6 } });
-        let prog = MProgram { funcs: alloc::vec![mainf, sum, mk], entry: 0, globals: Vec::new(), exports: Vec::new(), fields: alloc::vec![String::from("x"), String::from("y")], types, extern_sigs: alloc::collections::BTreeMap::new(), memory: easy_lang_ir::MemoryKind::default(), reg_notes: alloc::collections::BTreeMap::new(), mem_info: alloc::collections::BTreeMap::new(), default_args: alloc::collections::BTreeMap::new() };
+        let prog = MProgram { funcs: alloc::vec![mainf, sum, mk], entry: 0, globals: Vec::new(), exports: Vec::new(), fields: alloc::vec![String::from("x"), String::from("y")], types, extern_sigs: alloc::collections::BTreeMap::new(), memory: easy_lang_ir::MemoryKind::default(), reg_notes: alloc::collections::BTreeMap::new(), mem_info: alloc::collections::BTreeMap::new(), default_args: alloc::collections::BTreeMap::new(), type_fields: alloc::collections::BTreeMap::new() };
         let ir = crate::mir_llvm::compile_llvm(&prog).expect("llvm by-value aggregate");
         assert!(ir.contains("define i64 @f0()"), "main signature");
         assert!(ir.contains("define i64 @f1(%struct.P %p0)"), "sum takes %struct.P by value; IR:\n{}", ir);
@@ -620,7 +620,7 @@ mod tests {
         let mut idnotes = alloc::collections::BTreeMap::new();
         idnotes.insert(0u32, String::from("agg:P"));
         notes.insert(1u16, idnotes);
-        let prog = MProgram { funcs: alloc::vec![mainf, id], entry: 0, globals: Vec::new(), exports: Vec::new(), fields: alloc::vec![String::from("x"), String::from("y")], types, extern_sigs: alloc::collections::BTreeMap::new(), memory: easy_lang_ir::MemoryKind::default(), reg_notes: notes, mem_info: alloc::collections::BTreeMap::new(), default_args: alloc::collections::BTreeMap::new() };
+        let prog = MProgram { funcs: alloc::vec![mainf, id], entry: 0, globals: Vec::new(), exports: Vec::new(), fields: alloc::vec![String::from("x"), String::from("y")], types, extern_sigs: alloc::collections::BTreeMap::new(), memory: easy_lang_ir::MemoryKind::default(), reg_notes: notes, mem_info: alloc::collections::BTreeMap::new(), default_args: alloc::collections::BTreeMap::new(), type_fields: alloc::collections::BTreeMap::new() };
         let ir = crate::mir_llvm::compile_llvm(&prog).expect("llvm reg-note typed param");
         assert!(ir.contains("define %struct.P @f1(%struct.P %p0)"), "note-typed parameter and return must be %struct.P by value; IR:\n{}", ir);
         assert!(ir.contains("call %struct.P @f1(%struct.P %cagg0"), "call must pass %struct.P by value; IR:\n{}", ir);
@@ -685,7 +685,7 @@ mod tests {
         let mut mainnotes = alloc::collections::BTreeMap::new();
         mainnotes.insert(2u32, String::from("agg:P"));
         notes.insert(0u16, mainnotes);
-        let prog = MProgram { funcs: alloc::vec![mainf, id], entry: 0, globals: Vec::new(), exports: Vec::new(), fields: alloc::vec![String::from("x"), String::from("y")], types, extern_sigs: alloc::collections::BTreeMap::new(), memory: easy_lang_ir::MemoryKind::default(), reg_notes: notes, mem_info: alloc::collections::BTreeMap::new(), default_args: alloc::collections::BTreeMap::new() };
+        let prog = MProgram { funcs: alloc::vec![mainf, id], entry: 0, globals: Vec::new(), exports: Vec::new(), fields: alloc::vec![String::from("x"), String::from("y")], types, extern_sigs: alloc::collections::BTreeMap::new(), memory: easy_lang_ir::MemoryKind::default(), reg_notes: notes, mem_info: alloc::collections::BTreeMap::new(), default_args: alloc::collections::BTreeMap::new(), type_fields: alloc::collections::BTreeMap::new() };
         let ir = crate::mir_llvm::compile_llvm(&prog).expect("llvm local note aggregate");
         assert!(ir.contains("%agg2 = alloca %struct.P"), "local noted register must get a %struct.P SROA slot; IR:\n{}", ir);
         assert!(ir.contains("call %struct.P @f1(%struct.P %cagg0"), "local noted aggregate passed by value; IR:\n{}", ir);
@@ -696,6 +696,56 @@ mod tests {
         let bin = format!("{dir}/a.out");
         let c = std::process::Command::new("clang").args(["-O1", "-Wno-override-module", &ll, "-o", &bin]).output().unwrap();
         assert!(c.status.success(), "clang failed on local-note aggregate IR: {}\n{}", String::from_utf8_lossy(&c.stderr), ir);
+    }
+
+    #[test]
+    fn llvm_auto_field_access_from_agg_note_and_gep() {
+        // Automatic typed field access: a parameter noted `agg:P` (as MIR lowering now emits from
+        // `Func::param_types` / field writes) plus a `Gep(base, field+2)` Load is lowered through
+        // `%struct.P` with the layout field type — no hand-written `field:` note required.
+        use easy_lang_mir::ir::*;
+        let types = alloc::vec![easy_lang_ir::TypeDef {
+            id: 0, name: String::from("P"), kind: easy_lang_ir::TypeKind::Struct,
+            base: None, ifaces: Vec::new(),
+            fields: alloc::vec![
+                (String::from("x"), easy_lang_ir::TyRef::Scalar(Ty::I64)),
+                (String::from("y"), easy_lang_ir::TyRef::Scalar(Ty::I64)),
+            ],
+            methods: Vec::new(), is_ref: true,
+        }];
+        // sum(p: P): r1 = cast p to ptr; r2 = const 3 (field 1 + 2); r3 = gep r1, r2; r4 = load r3; ret r4.
+        let mut sum = MFunc { name: String::from("sum"), param_tys: alloc::vec![MTy::I64], ret_ty: MTy::I64, regs: alloc::vec![MTy::I64; 6], blocks: Vec::new() };
+        sum.regs[3] = MTy::Ptr;
+        let insts = alloc::vec![
+            MInst::Cast { dst: 1, from: MTy::I64, to: MTy::Ptr, src: 0 },
+            MInst::Const { dst: 2, ty: MTy::I64, val: 3 },
+            MInst::Gep { dst: 3, base: 1, idx: 2, scale: 8 },
+            MInst::Load { dst: 4, ty: MTy::I64, addr: 3 },
+        ];
+        sum.blocks.push(MBlock { params: alloc::vec![0], insts, term: MTerm::Ret { val: 4 } });
+        let mut mainf = MFunc { name: String::from("main"), param_tys: Vec::new(), ret_ty: MTy::I64, regs: alloc::vec![MTy::I64; 2], blocks: Vec::new() };
+        mainf.blocks.push(MBlock { params: Vec::new(), insts: alloc::vec![MInst::Const { dst: 0, ty: MTy::I64, val: 0 }], term: MTerm::Ret { val: 0 } });
+        let mut notes: alloc::collections::BTreeMap<u16, alloc::collections::BTreeMap<u32, String>> = alloc::collections::BTreeMap::new();
+        let mut sn = alloc::collections::BTreeMap::new();
+        sn.insert(0u32, String::from("agg:P"));
+        notes.insert(1u16, sn);
+        let mut tf: alloc::collections::BTreeMap<String, alloc::collections::BTreeMap<String, String>> = alloc::collections::BTreeMap::new();
+        let mut pm = alloc::collections::BTreeMap::new();
+        pm.insert(String::from("x"), String::from("i64"));
+        pm.insert(String::from("y"), String::from("i64"));
+        tf.insert(String::from("P"), pm);
+        let prog = MProgram { funcs: alloc::vec![mainf, sum], entry: 0, globals: Vec::new(), exports: Vec::new(), fields: alloc::vec![String::from("x"), String::from("y")], types, extern_sigs: alloc::collections::BTreeMap::new(), memory: easy_lang_ir::MemoryKind::default(), reg_notes: notes, mem_info: alloc::collections::BTreeMap::new(), default_args: alloc::collections::BTreeMap::new(), type_fields: tf };
+        let ir = crate::mir_llvm::compile_llvm(&prog).expect("llvm auto field access");
+        assert!(ir.contains("define i64 @f1(%struct.P %p0)"), "agg-note parameter passed by value");
+        assert!(ir.contains("getelementptr inbounds %struct.P, ptr %agg0, i32 0, i32 1"), "Gep Load lowered through %struct.P field 1; IR:\n{}", ir);
+        assert!(ir.contains("load i64, ptr %sfp"), "typed i64 field load");
+        let dir = format!("/tmp/ebllvm_autofield_{}", std::process::id());
+        std::fs::create_dir_all(&dir).unwrap();
+        let ll = format!("{dir}/a.ll");
+        std::fs::write(&ll, &ir).unwrap();
+        let bin = format!("{dir}/a.out");
+        let c = std::process::Command::new("clang").args(["-O1", "-Wno-override-module", &ll, "-o", &bin]).output().unwrap();
+        assert!(c.status.success(), "clang failed on auto-field IR: {}\n{}", String::from_utf8_lossy(&c.stderr), ir);
     }
 
     #[test]
@@ -728,7 +778,7 @@ mod tests {
         mn.insert(1u32, String::from("agg:P"));
         mn.insert(2u32, String::from("field:P.y:double"));
         notes.insert(0u16, mn);
-        let prog = MProgram { funcs: alloc::vec![mainf], entry: 0, globals: Vec::new(), exports: Vec::new(), fields: alloc::vec![String::from("x"), String::from("y")], types, extern_sigs: alloc::collections::BTreeMap::new(), memory: easy_lang_ir::MemoryKind::default(), reg_notes: notes, mem_info: alloc::collections::BTreeMap::new(), default_args: alloc::collections::BTreeMap::new() };
+        let prog = MProgram { funcs: alloc::vec![mainf], entry: 0, globals: Vec::new(), exports: Vec::new(), fields: alloc::vec![String::from("x"), String::from("y")], types, extern_sigs: alloc::collections::BTreeMap::new(), memory: easy_lang_ir::MemoryKind::default(), reg_notes: notes, mem_info: alloc::collections::BTreeMap::new(), default_args: alloc::collections::BTreeMap::new(), type_fields: alloc::collections::BTreeMap::new() };
         let ir = crate::mir_llvm::compile_llvm(&prog).expect("llvm field note access");
         assert!(ir.contains("getelementptr inbounds %struct.P, ptr %agg1, i32 0, i32 1"), "field note must select field 1 of %struct.P; IR:\n{}", ir);
         assert!(ir.contains("load double, ptr %sfp"), "field note double type must load as double; IR:\n{}", ir);

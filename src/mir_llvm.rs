@@ -364,6 +364,68 @@ fn build_typed_plan(f: &MFunc, p: &MProgram, fi: usize) -> TypedPlan {
             }
         }
     }
+    // Automatic typed field access from `agg:T` notes + Gep layout: a Load/Store whose address
+    // comes from `Gep(base, const field+2)` where `base` carries an `agg:T` note (parameter or
+    // record local annotated by MIR lowering) is lowered through `%struct.T` at that field with
+    // the layout's field type (no hand-written `field:` note required).
+    {
+        let mut agg_notes: alloc::collections::BTreeMap<VReg, String> = alloc::collections::BTreeMap::new();
+        if let Some(notes) = p.reg_notes.get(&(fi as u16)) {
+            for (&r, n) in notes { if let Some(t) = n.strip_prefix("agg:") { if layouts.contains_key(t) { agg_notes.insert(r, String::from(t)); } } }
+        }
+        for (k, tn) in &plan.param_types {
+            if let Some(&pr) = f.blocks.first().and_then(|b| b.params.get(*k)) { agg_notes.entry(pr).or_insert_with(|| tn.clone()); }
+        }
+        if !agg_notes.is_empty() {
+            // Gep map: dst -> (base, const field index) for scale 8 with idx >= 2.
+            let mut geps: alloc::collections::BTreeMap<VReg, (VReg, u32)> = alloc::collections::BTreeMap::new();
+            for bb in &f.blocks {
+                for gi in &bb.insts {
+                    if let MInst::Gep { dst, base, idx, scale } = gi {
+                        if *scale == 8 {
+                            if let Some(c) = consts.get(idx).copied() { if c >= 2 { geps.insert(*dst, (*base, (c - 2) as u32)); } }
+                        }
+                    }
+                }
+            }
+            // Propagate the note through Cast/Copy chains from the aggregate base to pointer regs.
+            let mut base_note: alloc::collections::BTreeMap<VReg, String> = agg_notes.clone();
+            for _ in 0..6 {
+                let mut changed = false;
+                for bb in &f.blocks {
+                    for ins in &bb.insts {
+                        if let MInst::Cast { dst, src, .. } | MInst::Copy { dst, src } = ins {
+                            if let Some(t) = base_note.get(src).cloned() { if base_note.insert(*dst, t).is_none() { changed = true; } }
+                        }
+                    }
+                }
+                if !changed { break; }
+            }
+            for (bi, b) in f.blocks.iter().enumerate() {
+                for (ii, ins) in b.insts.iter().enumerate() {
+                    if plan.accesses.contains_key(&(bi, ii)) { continue; }
+                    let (addr, load, val) = match ins {
+                        MInst::Load { dst, addr, .. } => (*addr, true, *dst),
+                        MInst::Store { addr, val, .. } => (*addr, false, *val),
+                        _ => continue,
+                    };
+                    let Some((gb, fidx)) = geps.get(&addr).copied() else { continue };
+                    let Some(tn) = base_note.get(&gb).cloned() else { continue };
+                    let Some(lay) = layouts.get(&tn) else { continue };
+                    let Some((_, fty, _)) = lay.order.get(fidx as usize) else { continue };
+                    let root = plan.reg_root.get(&gb).copied().unwrap_or(gb);
+                    plan.allocs.entry(root).or_insert_with(|| tn.clone());
+                    plan.reg_root.entry(gb).or_insert(root);
+                    plan.accesses.insert((bi, ii), TypedAccess {
+                        raw: root, ty: tn, field: fidx, fty: fty.clone(),
+                        val: if load { Some(val) } else { None },
+                        store_val: if load { None } else { Some(val) },
+                        store_float_src: None,
+                    });
+                }
+            }
+        }
+    }
     // Parameter aggregate types: a block-0 parameter register that is a recognised root.
     if let Some(b0) = f.blocks.first() {
         for (k, &pr) in b0.params.iter().enumerate() {
