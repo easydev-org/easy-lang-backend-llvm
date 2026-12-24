@@ -148,7 +148,7 @@ struct TypedPlan {
 
 /// Discover typed aggregate allocations and field accesses using the frontend `p.types` /
 /// `p.fields` metadata. Returns an empty plan when the function does not match a known type.
-fn build_typed_plan(f: &MFunc, p: &MProgram) -> TypedPlan {
+fn build_typed_plan(f: &MFunc, p: &MProgram, fi: usize) -> TypedPlan {
     let layouts = aggregate_layouts(p);
     let mut plan = TypedPlan { raws: 0, allocs: alloc::collections::BTreeMap::new(), reg_root: alloc::collections::BTreeMap::new(), param_types: alloc::collections::BTreeMap::new(), ret_type: None, accesses: alloc::collections::BTreeMap::new() };
     if layouts.is_empty() { return plan; }
@@ -275,7 +275,6 @@ fn build_typed_plan(f: &MFunc, p: &MProgram) -> TypedPlan {
         }
     }
     plan.raws = raws.len();
-    if raws.is_empty() { return plan; }
     // Per allocation root: pick the unique named aggregate type whose declared field count covers
     // the accessed field indices and whose field names match the global field table.
     let mut roots: alloc::collections::BTreeMap<VReg, Vec<(u32, bool, VReg, (usize, usize))>> = alloc::collections::BTreeMap::new();
@@ -331,6 +330,40 @@ fn build_typed_plan(f: &MFunc, p: &MProgram) -> TypedPlan {
         if let MTerm::Ret { val } = &b.term {
             if let Some(root) = plan.reg_root.get(val).copied() {
                 if let Some(t) = plan.allocs.get(&root) { plan.ret_type = Some(t.clone()); }
+            }
+        }
+    }
+    // Register-level semantic type notes (`MProgram::reg_notes`): a parameter noted as
+    // `agg:<Type>` (from the frontend's declared parameter type) is a by-value aggregate even
+    // when the callee never accesses a field; the note also seeds the `%agg` SROA slot so the
+    // callee can spill the `%struct.T` parameter and generic code can use its address.
+    if let Some(notes) = p.reg_notes.get(&(fi as u16)) {
+        if let Some(b0) = f.blocks.first() {
+            for (k, &pr) in b0.params.iter().enumerate() {
+                if let Some(note) = notes.get(&(pr as u32)) {
+                    if let Some(tn) = note.strip_prefix("agg:") {
+                        if layouts.contains_key(tn) {
+                            plan.param_types.insert(k, String::from(tn));
+                            plan.allocs.entry(pr).or_insert_with(|| String::from(tn));
+                            plan.reg_root.insert(pr, pr);
+                        }
+                    }
+                }
+            }
+        }
+        // A return register noted `agg:<Type>` (callee returns a value it received/created
+        // without field access) returns `%struct.T` by value.
+        for b in &f.blocks {
+            if let MTerm::Ret { val } = &b.term {
+                if let Some(note) = notes.get(&(*val as u32)) {
+                    if let Some(tn) = note.strip_prefix("agg:") {
+                        if layouts.contains_key(tn) {
+                            plan.ret_type = Some(String::from(tn));
+                            plan.allocs.entry(*val).or_insert_with(|| String::from(tn));
+                            plan.reg_root.entry(*val).or_insert(*val);
+                        }
+                    }
+                }
             }
         }
     }
@@ -406,7 +439,7 @@ pub fn compile_llvm(p: &MProgram) -> Result<String, String> {
 }
 
 fn emit_func(out: &mut String, fi: usize, f: &MFunc, p: &MProgram) -> Result<(), String> {
-    let plan = build_typed_plan(f, p);
+    let plan = build_typed_plan(f, p, fi);
     let layouts = aggregate_layouts(p);
     let params: Vec<String> = f.param_tys.iter().enumerate().map(|(i, t)| {
         if let Some(tn) = plan.param_types.get(&i) {
@@ -745,7 +778,7 @@ fn emit_inst(out: &mut String, f: &MFunc, p: &MProgram, plan: &TypedPlan, ins: &
         MInst::Call { dst, callee, args } => match callee {
             Callee::Direct(target) => {
                 let tf = &p.funcs[*target as usize];
-                let tplan = build_typed_plan(tf, p);
+                let tplan = build_typed_plan(tf, p, *target as usize);
                 let mut avs = Vec::new();
                 for (k, &a) in args.iter().enumerate() {
                     // By-value aggregate argument: the caller's aggregate is passed as `%struct.T`.

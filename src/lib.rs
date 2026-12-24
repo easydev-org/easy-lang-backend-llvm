@@ -560,6 +560,98 @@ mod tests {
     }
 
     #[test]
+    fn llvm_reg_note_typed_aggregate_param() {
+        // Register-level semantic type notes (`MProgram::reg_notes`): `id(P p) -> P` receives a
+        // struct parameter it never field-accesses; the note `agg:P` on the parameter register
+        // still types the parameter as `%struct.P` by value and the return as `%struct.P`.
+        use easy_lang_mir::ir::*;
+        let types = alloc::vec![easy_lang_ir::TypeDef {
+            id: 0, name: String::from("P"), kind: easy_lang_ir::TypeKind::Struct,
+            base: None, ifaces: Vec::new(),
+            fields: alloc::vec![
+                (String::from("x"), easy_lang_ir::TyRef::Scalar(Ty::I64)),
+                (String::from("y"), easy_lang_ir::TyRef::Scalar(Ty::I64)),
+            ],
+            methods: Vec::new(), is_ref: true,
+        }];
+        // id(p: P) -> P: returns the parameter unchanged (no field access at all).
+        let mut id = MFunc { name: String::from("id"), param_tys: alloc::vec![MTy::I64], ret_ty: MTy::I64, regs: alloc::vec![MTy::I64], blocks: Vec::new() };
+        id.blocks.push(MBlock { params: alloc::vec![0], insts: Vec::new(), term: MTerm::Ret { val: 0 } });
+        // main: build a P with x=11, y=22 via Alloc + Gep/Store, call id(p), read x+y of the
+        // returned aggregate.
+        let mut mainf = MFunc { name: String::from("main"), param_tys: Vec::new(), ret_ty: MTy::I64, regs: alloc::vec![MTy::I64; 16], blocks: Vec::new() };
+        let mut ai = alloc::vec![
+            MInst::Const { dst: 1, ty: MTy::I64, val: 32 },
+            MInst::Call { dst: Some(2), callee: Callee::Runtime(Rt::Alloc), args: alloc::vec![1] },
+            MInst::Cast { dst: 3, from: MTy::I64, to: MTy::Ptr, src: 2 },
+            MInst::Const { dst: 4, ty: MTy::I64, val: 2 },
+            MInst::Store { ty: MTy::I64, addr: 3, val: 4 },
+        ];
+        // x at word 2
+        ai.push(MInst::Cast { dst: 5, from: MTy::I64, to: MTy::Ptr, src: 2 });
+        ai.push(MInst::Const { dst: 6, ty: MTy::I64, val: 2 });
+        ai.push(MInst::Gep { dst: 7, base: 5, idx: 6, scale: 8 });
+        ai.push(MInst::Const { dst: 8, ty: MTy::I64, val: 11 });
+        ai.push(MInst::Store { ty: MTy::I64, addr: 7, val: 8 });
+        // y at word 3
+        ai.push(MInst::Cast { dst: 9, from: MTy::I64, to: MTy::Ptr, src: 2 });
+        ai.push(MInst::Const { dst: 10, ty: MTy::I64, val: 3 });
+        ai.push(MInst::Gep { dst: 11, base: 9, idx: 10, scale: 8 });
+        ai.push(MInst::Const { dst: 12, ty: MTy::I64, val: 22 });
+        ai.push(MInst::Store { ty: MTy::I64, addr: 11, val: 12 });
+        // p = id(p)
+        ai.push(MInst::Call { dst: Some(13), callee: Callee::Direct(1), args: alloc::vec![2] });
+        // sum returned aggregate fields (x at word 2, y at word 3) with fresh registers.
+        mainf.regs.resize(24, MTy::I64);
+        ai.push(MInst::Cast { dst: 16, from: MTy::I64, to: MTy::Ptr, src: 13 });
+        ai.push(MInst::Const { dst: 17, ty: MTy::I64, val: 2 });
+        ai.push(MInst::Gep { dst: 18, base: 16, idx: 17, scale: 8 });
+        ai.push(MInst::Load { dst: 19, ty: MTy::I64, addr: 18 });
+        ai.push(MInst::Cast { dst: 20, from: MTy::I64, to: MTy::Ptr, src: 13 });
+        ai.push(MInst::Const { dst: 21, ty: MTy::I64, val: 3 });
+        ai.push(MInst::Gep { dst: 22, base: 20, idx: 21, scale: 8 });
+        ai.push(MInst::Load { dst: 23, ty: MTy::I64, addr: 22 });
+        ai.push(MInst::Bin { dst: 14, op: MBin::Add, ty: MTy::I64, a: 19, b: 23 });
+        ai.push(MInst::Call { dst: None, callee: Callee::Runtime(Rt::PrintI64), args: alloc::vec![14] });
+        ai.push(MInst::Const { dst: 15, ty: MTy::I64, val: 0 });
+        mainf.blocks.push(MBlock { params: Vec::new(), insts: ai, term: MTerm::Ret { val: 15 } });
+        // The semantic note on id's parameter register (0) and return register (0).
+        let mut notes: alloc::collections::BTreeMap<u16, alloc::collections::BTreeMap<u32, String>> = alloc::collections::BTreeMap::new();
+        let mut idnotes = alloc::collections::BTreeMap::new();
+        idnotes.insert(0u32, String::from("agg:P"));
+        notes.insert(1u16, idnotes);
+        let prog = MProgram { funcs: alloc::vec![mainf, id], entry: 0, globals: Vec::new(), exports: Vec::new(), fields: alloc::vec![String::from("x"), String::from("y")], types, extern_sigs: alloc::collections::BTreeMap::new(), memory: easy_lang_ir::MemoryKind::default(), reg_notes: notes, mem_info: alloc::collections::BTreeMap::new(), default_args: alloc::collections::BTreeMap::new() };
+        let ir = crate::mir_llvm::compile_llvm(&prog).expect("llvm reg-note typed param");
+        assert!(ir.contains("define %struct.P @f1(%struct.P %p0)"), "note-typed parameter and return must be %struct.P by value; IR:\n{}", ir);
+        assert!(ir.contains("call %struct.P @f1(%struct.P %cagg0"), "call must pass %struct.P by value; IR:\n{}", ir);
+        let dir = format!("/tmp/ebllvm_note_{}", std::process::id());
+        std::fs::create_dir_all(&dir).unwrap();
+        let ll = format!("{dir}/a.ll");
+        std::fs::write(&ll, &ir).unwrap();
+        let bin = format!("{dir}/a.out");
+        let c = std::process::Command::new("clang").args(["-O1", "-Wno-override-module", &ll, "-o", &bin]).output().unwrap();
+        assert!(c.status.success(), "clang failed on reg-note aggregate IR: {}\n{}", String::from_utf8_lossy(&c.stderr), ir);
+        let o = std::process::Command::new(&bin).output().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert_eq!(out.trim(), "33", "x+y of the aggregate returned through id: {out:?}");
+        // MIR propagation: IR `Func::param_types` becomes `MProgram::reg_notes` (`agg:<Type>`).
+        let mut pb = ProgramBuilder::new();
+        let mut main_b = FnBuilder::new("main", &[]);
+        let z = main_b.const_i64(0);
+        main_b.ret(z);
+        let mut sum_b = FnBuilder::new("sum", &[("p", Ty::I64)]);
+        let x = sum_b.load("p").unwrap();
+        sum_b.ret(x);
+        pb.add(main_b.finish());
+        pb.add(sum_b.finish());
+        let mut ip = pb.build().unwrap();
+        ip.types = prog.types.clone();
+        ip.funcs[1].param_types = alloc::vec![String::from("P")];
+        let mm = easy_lang_mir::lower_program(&ip).expect("lower param_types program");
+        assert_eq!(mm.reg_notes.get(&1).and_then(|m| m.get(&0)).map(|s| s.as_str()), Some("agg:P"), "IR Func::param_types must propagate into MIR reg_notes");
+    }
+
+    #[test]
     fn llvm_typed_aggregate_sroa_layout() {
         // Typed aggregate lowering driven by IR `p.types` metadata: a struct with i64 + double
         // fields is laid out as a native LLVM `%struct.P` and field access uses typed
