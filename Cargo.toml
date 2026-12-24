@@ -1,0 +1,15 @@
+[package]
+name = "easy-backend-llvm"
+version = "0.1.0"
+edition = "2021"
+description = "LLVM IR (.ll) backend for the easy-lang SSA IR / MIR (lowered to native objects with llc/clang)"
+license = "MIT"
+repository = "https://github.com/easydev-org/easy-lang-backend-llvm"
+
+[lib]
+name = "easy_backend_llvm"
+path = "src/lib.rs"
+
+[dependencies]
+easy-lang-ir = { version = "0.1.0", path = "../easy-compiler/crates/easy-lang-ir" }
+easy-lang-mir = { version = "0.1.0", path = "../easy-compiler/crates/easy-lang-mir" }
