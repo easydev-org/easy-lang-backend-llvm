@@ -12,6 +12,9 @@
 //!   * the supported runtime subset is printing (`PrintI64`/`PrintF64`/`PrintStr`/`PrintVal` as
 //!     integers), `Alloc`/`Free`/`Memcpy`/`Memset` (no-ops through a declared `malloc`-free model:
 //!     `Alloc` returns a fresh slot from a static bump arena), and pure helpers.
+//!     Closures (`CallClosure` over the `[code][ncaps][caps...]` block), indirect calls
+//!     (`Callee::Indirect` via `inttoptr`), and default-argument call-site expansion (padding
+//!     omitted trailing arguments from `MProgram::default_args` literals) are lowered as well.
 //!     Any construct outside this documented subset returns an error (never wrong code).
 
 use alloc::format;
@@ -90,11 +93,11 @@ fn emit_func(out: &mut String, fi: usize, f: &MFunc, p: &MProgram) -> Result<(),
     for (r, t) in f.regs.iter().enumerate() {
         out.push_str(&format!("  %r{} = alloca {}\n", r, ll_ty(*t)));
     }
-    // copy incoming parameters into their block-0 parameter slots
+    // copy incoming parameters (`%p<k>`) into their block-0 parameter slots (`%r<pr>`)
     if let Some(b0) = f.blocks.first() {
         for (k, &pr) in b0.params.iter().enumerate() {
-            out.push_str(&format!("  %a{} = load {}, ptr %r{}\n", k, ll_ty(f.param_tys.get(k).copied().unwrap_or(MTy::I64)), k));
-            out.push_str(&format!("  store {} %a{}, ptr %r{}\n", ll_ty(f.param_tys.get(k).copied().unwrap_or(MTy::I64)), k, pr));
+            let ty = ll_ty(f.param_tys.get(k).copied().unwrap_or(MTy::I64));
+            out.push_str(&format!("  store {} %p{}, ptr %r{}\n", ty, k, pr));
         }
     }
     out.push_str(&format!("  br label %bb0\n"));
@@ -342,6 +345,28 @@ fn emit_inst(out: &mut String, f: &MFunc, p: &MProgram, ins: &MInst, ii: usize) 
                         avs.push(format!("i64 %cac{}", k));
                     } else {
                         avs.push(format!("{} {}", ll_ty(want), r));
+                    }
+                }
+                // Default-argument call-site expansion: when the callee declares trailing
+                // defaults (`MProgram::default_args[target][k]`), pad the missing trailing
+                // arguments with their literal default values.
+                if args.len() < tf.param_tys.len() {
+                    if let Some(dflts) = p.default_args.get(&(*target as u16)) {
+                        let mut k = args.len();
+                        while k < tf.param_tys.len() {
+                            if let Some(&dv) = dflts.get(&(k as u32)) {
+                                let want = tf.param_tys[k];
+                                if is_float(want) {
+                                    let d = f64::from_bits(dv as u64);
+                                    out.push_str(&format!("  %cad{} = fadd double {:?}, 0.0\n  store double %cad{}, ptr %r{}\n", k, d, k, tf.blocks.first().and_then(|b| b.params.get(k)).copied().unwrap_or(0)));
+                                    avs.push(format!("double {:?}", d));
+                                } else {
+                                    let v = match want { MTy::I32 => (dv as i32) as i64, MTy::I16 => (dv as i16) as i64, MTy::I8 => (dv as i8) as i64, _ => dv };
+                                    avs.push(format!("i64 {}", v));
+                                }
+                                k += 1;
+                            } else { break; }
+                        }
                     }
                 }
                 let call = format!("call {} @f{}({})", ll_ty(tf.ret_ty), target, avs.join(", "));

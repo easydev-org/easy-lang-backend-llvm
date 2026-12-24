@@ -280,10 +280,49 @@ mod tests {
                 term: MTerm::Ret { val: 2 },
             };
             mf.blocks.push(b0);
-            let mp = MProgram { funcs: alloc::vec![mf], entry: 0, globals: Vec::new(), exports: Vec::new(), fields: Vec::new(), types: Vec::new(), extern_sigs: alloc::collections::BTreeMap::new(), memory: easy_lang_ir::MemoryKind::default(), reg_notes: alloc::collections::BTreeMap::new(), mem_info: alloc::collections::BTreeMap::new() };
+            let mp = MProgram { funcs: alloc::vec![mf], entry: 0, globals: Vec::new(), exports: Vec::new(), fields: Vec::new(), types: Vec::new(), extern_sigs: alloc::collections::BTreeMap::new(), memory: easy_lang_ir::MemoryKind::default(), reg_notes: alloc::collections::BTreeMap::new(), mem_info: alloc::collections::BTreeMap::new(), default_args: alloc::collections::BTreeMap::new() };
             let ir2 = crate::mir_llvm::compile_llvm(&mp).expect("llvm indirect lowering");
             assert!(ir2.contains("inttoptr (i64"), "indirect call IR must cast the address to a function pointer");
         }
+    }
+
+    #[test]
+    fn llvm_default_args_call_site_expansion() {
+        // Callee `add(a, b)` with default b = 5 (`MProgram::default_args`); the caller invokes
+        // `add` with one argument — the LLVM backend pads the trailing default literal.
+        // Entry is funcs[0]: build main first (calls index 1), then `add`.
+        let mut m = FnBuilder::new("main", &[]);
+        let one2 = m.const_i64(2);
+        let r2 = m.call(1, &[one2], Ty::I64);
+        m.print(r2);
+        let z2 = m.const_i64(0);
+        m.ret(z2);
+        let mut g2 = FnBuilder::new("add", &[("a", Ty::I64), ("b", Ty::I64)]);
+        let ga2 = g2.load("a").unwrap();
+        let gb2 = g2.load("b").unwrap();
+        let gr2 = g2.bin(BinOp::Add, ga2, gb2);
+        g2.ret(gr2);
+        let mut pb = ProgramBuilder::new();
+        pb.add(m.finish());
+        pb.add(g2.finish());
+        let p = pb.build().unwrap();
+        let mut mir = easy_lang_mir::lower_program(&p).expect("lower default-arg program");
+        let mut dflts = alloc::collections::BTreeMap::new();
+        dflts.insert(1u32, 5i64);
+        mir.default_args.insert(1u16, dflts);
+        let out = {
+            let ir = crate::mir_llvm::compile_llvm(&mir).expect("llvm default args");
+            let dir = format!("/tmp/ebllvm_defargs_{}", std::process::id());
+            std::fs::create_dir_all(&dir).unwrap();
+            let ll = format!("{dir}/a.ll");
+            std::fs::write(&ll, &ir).unwrap();
+            let bin = format!("{dir}/a.out");
+            let c = std::process::Command::new("clang").args(["-O1", "-Wno-override-module", &ll, "-o", &bin]).output().unwrap();
+            assert!(c.status.success(), "clang failed: {}\nIR:\n{}", String::from_utf8_lossy(&c.stderr), ir);
+            let o = std::process::Command::new(&bin).output().unwrap();
+            String::from_utf8_lossy(&o.stdout).into_owned()
+        };
+        assert_eq!(out.trim(), "7", "llvm default-argument call-site expansion");
     }
 
     #[test]
