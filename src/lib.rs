@@ -597,6 +597,51 @@ mod tests {
     }
 
     #[test]
+    fn llvm_nested_aggregate_store_by_value() {
+        // Storing one aggregate into a nested inline aggregate field (`o.inner = inner`): the
+        // nested field is written by loading the source aggregate's whole `%struct.Inner` slot
+        // (by value), not by storing an i64 handle word.
+        use easy_lang_mir::ir::*;
+        let types = alloc::vec![
+            easy_lang_ir::TypeDef { id: 0, name: String::from("Inner"), kind: easy_lang_ir::TypeKind::Struct, base: None, ifaces: Vec::new(),
+                fields: alloc::vec![(String::from("v"), easy_lang_ir::TyRef::Scalar(Ty::I64))], methods: Vec::new(), is_ref: true },
+            easy_lang_ir::TypeDef { id: 1, name: String::from("Outer"), kind: easy_lang_ir::TypeKind::Struct, base: None, ifaces: Vec::new(),
+                fields: alloc::vec![(String::from("tag"), easy_lang_ir::TyRef::Scalar(Ty::I64)), (String::from("inner"), easy_lang_ir::TyRef::Named(0))], methods: Vec::new(), is_ref: true },
+        ];
+        // make(o: Outer, i: Inner) { o.inner = i; return o }  -> regs: 0=o, 1=i
+        let mut mk = MFunc { name: String::from("set"), param_tys: alloc::vec![MTy::I64, MTy::I64], ret_ty: MTy::I64, regs: alloc::vec![MTy::I64; 8], blocks: Vec::new() };
+        mk.regs[2] = MTy::Ptr; mk.regs[4] = MTy::Ptr;
+        let insts = alloc::vec![
+            MInst::Cast { dst: 2, from: MTy::I64, to: MTy::Ptr, src: 0 },
+            MInst::Const { dst: 3, ty: MTy::I64, val: 3 },
+            MInst::Gep { dst: 4, base: 2, idx: 3, scale: 8 },
+            MInst::Store { ty: MTy::I64, addr: 4, val: 1 },
+        ];
+        mk.blocks.push(MBlock { params: alloc::vec![0, 1], insts, term: MTerm::Ret { val: 0 } });
+        let mut mainf = MFunc { name: String::from("main"), param_tys: Vec::new(), ret_ty: MTy::I64, regs: alloc::vec![MTy::I64; 2], blocks: Vec::new() };
+        mainf.blocks.push(MBlock { params: Vec::new(), insts: alloc::vec![MInst::Const { dst: 0, ty: MTy::I64, val: 0 }], term: MTerm::Ret { val: 0 } });
+        let mut notes: alloc::collections::BTreeMap<u16, alloc::collections::BTreeMap<u32, String>> = alloc::collections::BTreeMap::new();
+        let mut sn = alloc::collections::BTreeMap::new();
+        sn.insert(0u32, String::from("agg:Outer"));
+        sn.insert(1u32, String::from("agg:Inner"));
+        notes.insert(1u16, sn);
+        let prog = MProgram { funcs: alloc::vec![mainf, mk], entry: 0, globals: Vec::new(), exports: Vec::new(), fields: alloc::vec![String::from("tag"), String::from("inner"), String::from("v")], types, extern_sigs: alloc::collections::BTreeMap::new(), memory: easy_lang_ir::MemoryKind::default(), reg_notes: notes, mem_info: alloc::collections::BTreeMap::new(), default_args: alloc::collections::BTreeMap::new(), type_fields: alloc::collections::BTreeMap::new() };
+        let ir = crate::mir_llvm::compile_llvm(&prog).expect("llvm nested aggregate store");
+        // Both aggregates arrive by value as `%struct.*` parameters.
+        assert!(ir.contains("%struct.Outer %p0") && ir.contains("%struct.Inner %p1"), "aggregate params by value; IR:\n{}", ir);
+        // The nested field store copies `%struct.Inner` from the source aggregate slot.
+        assert!(ir.contains("load %struct.Inner, ptr %agg1"), "nested field store loads source %struct.Inner by value; IR:\n{}", ir);
+        assert!(ir.contains("store %struct.Inner %sfs"), "nested field store writes %struct.Inner; IR:\n{}", ir);
+        let dir = format!("/tmp/ebllvm_neststore_{}", std::process::id());
+        std::fs::create_dir_all(&dir).unwrap();
+        let ll = format!("{dir}/a.ll");
+        std::fs::write(&ll, &ir).unwrap();
+        let bin = format!("{dir}/a.out");
+        let c = std::process::Command::new("clang").args(["-O1", "-Wno-override-module", &ll, "-o", &bin]).output().unwrap();
+        assert!(c.status.success(), "clang failed on nested store IR: {}\n{}", String::from_utf8_lossy(&c.stderr), ir);
+    }
+
+    #[test]
     fn llvm_nested_named_aggregate_layout() {
         // Nested named aggregate field: an outer struct `Outer` has a `inner` field typed by a
         // named `Inner` TypeDef (`TyRef::Named(1)`). The typed layout emits `%struct.Outer` with

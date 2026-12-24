@@ -138,11 +138,14 @@ struct TypedAccess {
     /// Field path from the root aggregate (`[field]` for a direct field, `[f1, f2, ...]` for a
     /// field reached through inline nested named aggregates).
     path: Vec<u32>,
+    /// For a store whose value is another aggregate root (writing one aggregate into a nested
+    /// inline aggregate field, e.g. `o.inner = inner`): that root register's `%agg` slot.
+    store_from_root: Option<VReg>,
 }
 
 impl TypedAccess {
     fn direct(raw: VReg, ty: String, field: u32, fty: String, val: Option<VReg>, store_val: Option<VReg>, store_float_src: Option<VReg>) -> TypedAccess {
-        TypedAccess { raw, ty, field, fty, val, store_val, store_float_src, path: alloc::vec![field] }
+        TypedAccess { raw, ty, field, fty, val, store_val, store_float_src, path: alloc::vec![field], store_from_root: None }
     }
 }
 
@@ -469,10 +472,20 @@ fn build_typed_plan(f: &MFunc, p: &MProgram, fi: usize) -> TypedPlan {
                         plan.reg_root.entry(gb).or_insert(root);
                         let mut path = parent_path.clone();
                         path.push(fidx);
-                        let acc = TypedAccess { raw: root, ty: root_ty.clone(), field: fidx, fty: fty.clone(),
+                        let mut acc = TypedAccess { raw: root, ty: root_ty.clone(), field: fidx, fty: fty.clone(),
                             val: if load { Some(val) } else { None },
                             store_val: if load { None } else { Some(val) },
-                            store_float_src: None, path: path.clone() };
+                            store_float_src: None, path: path.clone(), store_from_root: None };
+                        // Storing another aggregate into a nested inline aggregate field: take the
+                        // value from that aggregate's `%agg` slot (by value) rather than an i64 word.
+                        if !load && fty.starts_with("%struct.") {
+                            let want = fty.strip_prefix("%struct.").unwrap_or("");
+                            if let Some((src_root, _, _)) = hp.get(&val) {
+                                if let Some(t) = plan.allocs.get(src_root).map(|t| t.as_str()).or_else(|| p.types.iter().find(|t| t.name == want).map(|_| want)) {
+                                    if t == want { acc.store_from_root = Some(*src_root); }
+                                }
+                            }
+                        }
                         plan.accesses.insert((bi, ii), acc);
                         if let (Some(d), Some(_nm)) = (dst, fty.strip_prefix("%struct.")) {
                             // The loaded handle refers to the nested inline aggregate at `path`,
@@ -832,7 +845,7 @@ fn emit_typed_access(out: &mut String, plan: &TypedPlan, layouts: &alloc::collec
                     // Store into an inline nested aggregate: when the value register is a known
                     // aggregate root of the same type, copy its `%agg` slot; otherwise zero-init.
                     let nested_type = alloc::string::String::from(nm);
-                    let src = plan.reg_root.get(&val).and_then(|r| plan.allocs.get(r)).filter(|t| **t == nested_type).and_then(|_| plan.reg_root.get(&val).copied());
+                    let src = acc.store_from_root.or_else(|| plan.reg_root.get(&val).and_then(|r| plan.allocs.get(r)).filter(|t| **t == nested_type).and_then(|_| plan.reg_root.get(&val).copied()));
                     if let Some(r) = src {
                         out.push_str(&format!("  %sfs{i} = load {fty}, ptr %agg{r}\n  store {fty} %sfs{i}, ptr %sfp{i}\n", i = ii, fty = fty, r = r));
                     } else {
