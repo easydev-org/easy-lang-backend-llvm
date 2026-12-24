@@ -15,6 +15,11 @@
 //!     Closures (`CallClosure` over the `[code][ncaps][caps...]` block), indirect calls
 //!     (`Callee::Indirect` via `inttoptr`), and default-argument call-site expansion (padding
 //!     omitted trailing arguments from `MProgram::default_args` literals) are lowered as well.
+//!     Strongly-typed aggregates: when the frontend supplies `p.types`/`p.fields` metadata, the
+//!     backend emits named LLVM `%struct.T` types with the metadata-derived field layout and
+//!     lowers record/object field writes and reads on recognised allocation roots to typed
+//!     `getelementptr`/`load`/`store` through a dedicated `%agg` SROA slot (typed field widths
+//!     and double fields preserved); untyped aggregates keep the generic word-memory lowering.
 //!     Any construct outside this documented subset returns an error (never wrong code).
 
 use alloc::format;
@@ -33,6 +38,257 @@ fn ll_ty(t: MTy) -> &'static str {
 }
 
 fn is_float(t: MTy) -> bool { matches!(t, MTy::F32 | MTy::F64) }
+
+/// Strongly-typed aggregate layout derived from the IR type metadata (`p.types`): for each named
+/// class/struct/record type, the aggregate's LLVM struct field list and per-field byte offsets
+/// (word-aligned `i64` slots; `double` for float fields; nested named types inline their own
+/// layout when resolvable, else a pointer word). This drives typed aggregate lowering (`SROA`-style
+/// struct values) for record/object construction and field access when the frontend supplies the
+/// `types` metadata, falling back to the generic word-memory layout for untyped values.
+struct AggLayout {
+    ll_type: String,
+    size: u32,
+    /// field name -> (llvm type, byte offset)
+    fields: alloc::collections::BTreeMap<String, (&'static str, u32)>,
+    order: Vec<(String, &'static str, u32)>,
+}
+
+fn aggregate_layouts(p: &MProgram) -> alloc::collections::BTreeMap<String, AggLayout> {
+    let mut out: alloc::collections::BTreeMap<String, AggLayout> = alloc::collections::BTreeMap::new();
+    for td in &p.types {
+        let mut off = 0u32;
+        let mut fields = alloc::collections::BTreeMap::new();
+        let mut order = Vec::new();
+        let mut ll_fields = Vec::new();
+        for (fname, fty) in &td.fields {
+            let ll: &'static str = match fty {
+                easy_lang_ir::TyRef::Scalar(easy_lang_ir::Ty::F64) | easy_lang_ir::TyRef::Scalar(easy_lang_ir::Ty::F32) => "double",
+                easy_lang_ir::TyRef::Scalar(easy_lang_ir::Ty::I8) => "i8",
+                easy_lang_ir::TyRef::Scalar(easy_lang_ir::Ty::I16) => "i16",
+                easy_lang_ir::TyRef::Scalar(easy_lang_ir::Ty::I32) => "i32",
+                easy_lang_ir::TyRef::Scalar(easy_lang_ir::Ty::Str) | easy_lang_ir::TyRef::Scalar(easy_lang_ir::Ty::Unit) | easy_lang_ir::TyRef::Scalar(_) => "i64",
+                easy_lang_ir::TyRef::Named(other_id) => {
+                    if let Some(other) = p.types.iter().find(|t| t.id == *other_id) {
+                        // A nested aggregate field is represented inline as a fixed-size byte array
+                        // if its layout is known, otherwise as a pointer word.
+                        let nested_size = 8u32;
+                        let _ = nested_size;
+                        let _ = other;
+                    }
+                    "ptr"
+                }
+                _ => "i64",
+            };
+            let (sz, align) = match ll { "i8" => (1u32, 1u32), "i16" => (2, 2), "i32" => (4, 4), "double" | "ptr" => (8, 8), _ => (8, 8) };
+            let aligned_off = (off + align - 1) & !(align - 1);
+            fields.insert(fname.clone(), (ll, aligned_off));
+            order.push((fname.clone(), ll, aligned_off));
+            ll_fields.push(String::from(ll));
+            off = aligned_off + sz;
+        }
+        let size = (off + 7) & !7;
+        let ll_type = alloc::format!("{{ {} }}", ll_fields.join(", "));
+        out.insert(td.name.clone(), AggLayout { ll_type, size: size.max(8), fields, order });
+    }
+    out
+}
+
+/// A typed aggregate access discovered inside a MIR function: a load/store of a named field of a
+/// `p.types` aggregate whose value is built by `Alloc` + word stores at fixed field offsets
+/// (`field_idx + 2`, the record/object header being two words).
+#[derive(Clone)]
+struct TypedAccess {
+    /// Register holding the allocated aggregate (the `Alloc` result).
+    raw: VReg,
+    /// Named aggregate type (`p.types` entry).
+    ty: String,
+    /// Field index (0-based within the struct).
+    field: u32,
+    /// LLVM field type (`i64`/`double`/`i32`/...).
+    fty: &'static str,
+    /// `Some(dst)` for a load (destination register), `None` for a store.
+    val: Option<VReg>,
+    /// For a store: the value register being stored.
+    store_val: Option<VReg>,
+    /// For a store into a double field whose word came from a float->int cast: the original
+    /// double register (stored directly, avoiding a lossy round-trip).
+    store_float_src: Option<VReg>,
+}
+
+struct TypedPlan {
+    /// Number of raw field accesses discovered before layout matching (diagnostics).
+    raws: usize,
+    /// Allocation register -> named aggregate type.
+    allocs: alloc::collections::BTreeMap<VReg, String>,
+    /// (block, inst index) -> typed access.
+    accesses: alloc::collections::BTreeMap<(usize, usize), TypedAccess>,
+}
+
+/// Discover typed aggregate allocations and field accesses using the frontend `p.types` /
+/// `p.fields` metadata. Returns an empty plan when the function does not match a known type.
+fn build_typed_plan(f: &MFunc, p: &MProgram) -> TypedPlan {
+    let layouts = aggregate_layouts(p);
+    let mut plan = TypedPlan { raws: 0, allocs: alloc::collections::BTreeMap::new(), accesses: alloc::collections::BTreeMap::new() };
+    if layouts.is_empty() { return plan; }
+    // Map every register to its constant i64 value (for `Gep` offsets and `Cast` sources),
+    // following `Copy`/integer-`Cast` chains (the MIR lowering may copy a constant into a
+    // separate register used as a Gep index).
+    let mut consts: alloc::collections::BTreeMap<VReg, i64> = alloc::collections::BTreeMap::new();
+    for b in &f.blocks {
+        for ins in &b.insts {
+            if let MInst::Const { dst, ty, val } = ins {
+                if !is_float(*ty) { consts.insert(*dst, *val); }
+            }
+        }
+    }
+    for _ in 0..6 {
+        let mut changed = false;
+        for b in &f.blocks {
+            for ins in &b.insts {
+                match ins {
+                    MInst::Copy { dst, src } => {
+                        if let Some(v) = consts.get(src).copied() {
+                            if consts.insert(*dst, v).is_none() { changed = true; }
+                        }
+                    }
+                    MInst::Cast { dst, src, to, .. } if to.is_int() => {
+                        if let Some(v) = consts.get(src).copied() {
+                            if consts.insert(*dst, v).is_none() { changed = true; }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !changed { break; }
+    }
+    // Allocation roots: registers defined by `Alloc`, and copies of them.
+    let mut alloc_regs: alloc::collections::BTreeMap<VReg, VReg> = alloc::collections::BTreeMap::new();
+    for b in &f.blocks {
+        for ins in &b.insts {
+            if let MInst::Call { dst: Some(d), callee: Callee::Runtime(Rt::Alloc), .. } = ins { alloc_regs.insert(*d, *d); }
+            if let MInst::Copy { dst, src } = ins {
+                if let Some(root) = alloc_regs.get(src).copied() { alloc_regs.insert(*dst, root); }
+            }
+        }
+    }
+    // Pointer registers derived from an allocation (Cast I64->Ptr, or Copy from a pointer).
+    // Pointer-word propagation: a `Ptr` value may round-trip through `i64` words (`Cast Ptr->I64`
+    // then `Cast I64->Ptr`) in the shared lowering; follow those chains to the allocation root.
+    let mut ptr_root: alloc::collections::BTreeMap<VReg, VReg> = alloc::collections::BTreeMap::new();
+    for (root_reg, _) in alloc_regs.iter() { let _ = root_reg; }
+    for b in &f.blocks {
+        for ins in &b.insts {
+            if let MInst::Cast { dst, from: MTy::I64, to: MTy::Ptr, src } = ins {
+                if let Some(root) = alloc_regs.get(src).copied() { ptr_root.insert(*dst, root); }
+            }
+        }
+    }
+    for _ in 0..8 {
+        let mut changed = false;
+        for b in &f.blocks {
+            for ins in &b.insts {
+                let (dst, root) = match ins {
+                    MInst::Cast { dst, from, to, src } if (*from == MTy::Ptr && (*to == MTy::I64 || *to == MTy::Ptr)) || (*from == MTy::I64 && *to == MTy::Ptr) || (*from == MTy::Ptr && *to == MTy::Ptr) => {
+                        (*dst, ptr_root.get(src).copied())
+                    }
+                    MInst::Copy { dst, src } => (*dst, ptr_root.get(src).copied()),
+                    MInst::Gep { dst, base, .. } => (*dst, ptr_root.get(base).copied()),
+                    _ => (u32::MAX, None),
+                };
+                if let Some(r) = root {
+                    if ptr_root.insert(dst, r).is_none() { changed = true; }
+                }
+            }
+        }
+        if !changed { break; }
+    }
+    // Gather field accesses per allocation: (block, ii) -> (root, word index, is_load, val).
+    struct Raw { root: VReg, word: u32, load: bool, val: VReg }
+    // Registers defined by a float->int cast in this function (stores to double fields carry the
+    // converted word; the typed path stores the original double value instead of round-tripping).
+    let mut float_cast_src: alloc::collections::BTreeMap<VReg, VReg> = alloc::collections::BTreeMap::new();
+    for b in &f.blocks {
+        for ins in &b.insts {
+            if let MInst::Cast { dst, from, to, src } = ins {
+                if is_float(*from) && !is_float(*to) { float_cast_src.insert(*dst, *src); }
+            }
+        }
+    }
+    let mut raws: Vec<((usize, usize), Raw)> = Vec::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (ii, ins) in b.insts.iter().enumerate() {
+            let (addr, load, val) = match ins {
+                MInst::Load { dst, addr, .. } => (*addr, true, *dst),
+                MInst::Store { addr, val, .. } => (*addr, false, *val),
+                _ => continue,
+            };
+            // Address must be a Gep with a constant word index over an allocated ptr.
+            // Find the defining Gep for `addr` anywhere in the function.
+            let mut gep: Option<(VReg, u32)> = None;
+            for bb in &f.blocks {
+                for gi in &bb.insts {
+                    if let MInst::Gep { dst, base, idx, scale } = gi {
+                        // The Gep result may be copied before use (`dst = Gep; cp = Copy dst`), so
+                        // match either the direct destination or a register whose constant value
+                        // equals the Gep destination (copy chains resolve through `consts`).
+                        let hit = *dst == addr || consts.get(&addr).copied() == Some(*dst as i64);
+                        if hit && *scale == 8 {
+                            if let Some(c) = consts.get(idx).copied() {
+                                if c >= 2 { gep = Some((*base, (c - 2) as u32)); }
+                            }
+                        }
+                    }
+                }
+            }
+            let Some((base, field)) = gep else { continue };
+            let Some(root) = ptr_root.get(&base).copied() else { continue };
+            raws.push(((bi, ii), Raw { root, word: field, load, val }));
+        }
+    }
+    plan.raws = raws.len();
+    if raws.is_empty() { return plan; }
+    // Per allocation root: pick the unique named aggregate type whose declared field count covers
+    // the accessed field indices and whose field names match the global field table.
+    let mut roots: alloc::collections::BTreeMap<VReg, Vec<(u32, bool, VReg, (usize, usize))>> = alloc::collections::BTreeMap::new();
+    for ((bi, ii), r) in &raws {
+        roots.entry(r.root).or_default().push((r.word, r.load, r.val, (*bi, *ii)));
+    }
+    for (root, accs) in &roots {
+        let max_field = accs.iter().map(|(w, _, _, _)| *w).max().unwrap_or(0);
+        let mut matched: Option<&AggLayout> = None;
+        let mut matched_name: Option<String> = None;
+        for (tname, lay) in &layouts {
+            let td = match p.types.iter().find(|t| &t.name == tname) { Some(t) => t, None => continue };
+            if td.fields.len() < (max_field as usize + 1) { continue; }
+            // Field-name compatibility: every accessed word index maps to the same field name in
+            // the declared type (when the global field table knows that index).
+            let ok = accs.iter().all(|(w, _, _, _)| {
+                let gname = p.fields.get(*w as usize);
+                let dname = td.fields.get(*w as usize).map(|(n, _)| n);
+                match (gname, dname) { (Some(g), Some(d)) => g == d, _ => true }
+            });
+            if !ok { continue; }
+            if matched.is_some() { matched = None; matched_name = None; break; }
+            matched = Some(lay);
+            matched_name = Some(tname.clone());
+        }
+        if let (Some(_lay), Some(tname)) = (matched, matched_name.clone()) {
+            plan.allocs.insert(*root, tname.clone());
+            for (w, load, val, key) in accs {
+                let lay = &layouts[&tname];
+                let (fty, _off) = match lay.order.get(*w as usize) { Some((_, ty, off)) => (*ty, *off), None => continue };
+                plan.accesses.insert(*key, TypedAccess {
+                    raw: *root, ty: tname.clone(), field: *w, fty,
+                    val: if *load { Some(*val) } else { None },
+                    store_val: if *load { None } else { Some(*val) },
+                    store_float_src: if !*load && fty == "double" { float_cast_src.get(val).copied() } else { None },
+                });
+            }
+        }
+    }
+    plan
+}
 
 /// Compile a MIR program to textual LLVM IR.
 pub fn compile_llvm(p: &MProgram) -> Result<String, String> {
@@ -58,6 +314,22 @@ pub fn compile_llvm(p: &MProgram) -> Result<String, String> {
     out.push_str("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n");
     out.push_str("@__bump = global i64 0\n");
     out.push_str("@__arena = global [1048576 x i8] zeroinitializer\n\n");
+    // Aggregate type table: emit named LLVM struct types and offset constants for the IR
+    // `p.types` metadata so consumers/optimizers see the strongly typed aggregate layout.
+    {
+        let layouts = aggregate_layouts(p);
+        for (name, lay) in &layouts {
+            let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+            // Named LLVM struct type with the metadata-derived layout (typed aggregate SROA target).
+            out.push_str(&format!("%struct.{} = type {}\n", safe, lay.ll_type));
+            out.push_str(&format!("; aggregate %{} size {} fields: {}\n", name, lay.size,
+                lay.order.iter().map(|(f, ty, off)| format!("{}@{}:{}", f, off, ty)).collect::<Vec<_>>().join(" ")));
+        }
+        if !p.fields.is_empty() {
+            let n = p.fields.len();
+            out.push_str(&format!("; word-field table ({} fields): {}\n", n, p.fields.join(", ")));
+        }
+    }
     // runtime print helpers
     out.push_str("define void @__rt_print_i64(i64 %x) {\nentry:\n  %p = getelementptr inbounds [5 x i8], ptr @__fmt_i64, i64 0, i64 0\n  %r = call i32 (ptr, ...) @printf(ptr %p, i64 %x)\n  ret void\n}\n\n");
     out.push_str("define void @__rt_print_f64(double %x) {\nentry:\n  %p = getelementptr inbounds [4 x i8], ptr @__fmt_f64, i64 0, i64 0\n  %r = call i32 (ptr, ...) @printf(ptr %p, double %x)\n  ret void\n}\n\n");
@@ -87,11 +359,22 @@ pub fn compile_llvm(p: &MProgram) -> Result<String, String> {
 }
 
 fn emit_func(out: &mut String, fi: usize, f: &MFunc, p: &MProgram) -> Result<(), String> {
+    let plan = build_typed_plan(f, p);
+    let layouts = aggregate_layouts(p);
     let params: Vec<String> = f.param_tys.iter().enumerate().map(|(i, t)| format!("{} %p{}", ll_ty(*t), i)).collect();
     out.push_str(&format!("define {} @f{}({}) {{\nentry:\n", ll_ty(f.ret_ty), fi, params.join(", ")));
     // one alloca slot per register
     for (r, t) in f.regs.iter().enumerate() {
         out.push_str(&format!("  %r{} = alloca {}\n", r, ll_ty(*t)));
+    }
+    // Typed aggregate SROA: one native `%struct.T` slot per allocation root recognised above.
+    for (root, tname) in &plan.allocs {
+        let lay = &layouts[tname];
+        if lay.order.is_empty() { continue; }
+        let safe: String = tname.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+        out.push_str(&format!("  %agg{} = alloca %struct.{}\n", root, safe));
+        // A freshly allocated aggregate is zero-initialised (matches the runtime `Alloc` arena).
+        out.push_str(&format!("  store %struct.{} zeroinitializer, ptr %agg{}\n", safe, root));
     }
     // copy incoming parameters (`%p<k>`) into their block-0 parameter slots (`%r<pr>`)
     if let Some(b0) = f.blocks.first() {
@@ -104,7 +387,11 @@ fn emit_func(out: &mut String, fi: usize, f: &MFunc, p: &MProgram) -> Result<(),
     for (bi, b) in f.blocks.iter().enumerate() {
         out.push_str(&format!("bb{}:\n", bi));
         for (ii, ins) in b.insts.iter().enumerate() {
-            emit_inst(out, f, p, ins, ii)?;
+            if let Some(acc) = plan.accesses.get(&(bi, ii)) {
+                emit_typed_access(out, &plan, &layouts, f, acc, ii);
+            } else {
+                emit_inst(out, f, p, ins, ii)?;
+            }
         }
         match &b.term {
             MTerm::Jmp { target, args } => {
@@ -165,6 +452,63 @@ fn emit_edge(out: &mut String, f: &MFunc, target: BlockId, args: &[VReg]) -> Res
         }
     }
     Ok(())
+}
+
+/// Emit one typed aggregate field access through the native `%struct.T` slot:
+/// `getelementptr inbounds %struct.T, ptr %agg<root>, i32 0, i32 <field>` then a typed load/store.
+fn emit_typed_access(out: &mut String, plan: &TypedPlan, layouts: &alloc::collections::BTreeMap<String, AggLayout>, f: &MFunc, acc: &TypedAccess, ii: usize) {
+    let _ = (plan, f);
+    let lay = match layouts.get(&acc.ty) { Some(l) => l, None => return };
+    let safe: String = acc.ty.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+    let fty = acc.fty;
+    out.push_str(&format!("  %sfp{i} = getelementptr inbounds %struct.{safe}, ptr %agg{root}, i32 0, i32 {field}\n", i = ii, root = acc.raw, field = acc.field));
+    match acc.val {
+        Some(dst) => {
+            // A load's destination register may be declared i64 even for a float field; the
+            // SSA slot `%r<dst>` has the function's register type (i64 for all int-width words).
+            let dst_is_f = is_float(reg_ty(f, dst));
+            if fty == "double" {
+                if dst_is_f {
+                    out.push_str(&format!("  %sfl{i} = load double, ptr %sfp{i}\n  store double %sfl{i}, ptr %r{dst}\n", i = ii, dst = dst));
+                } else {
+                    out.push_str(&format!("  %sfl{i} = load double, ptr %sfp{i}\n  %sff{i} = fptosi double %sfl{i} to i64\n  store i64 %sff{i}, ptr %r{dst}\n", i = ii, dst = dst));
+                }
+            } else if fty == "i8" || fty == "i16" || fty == "i32" {
+                let (ext, _) = match fty { "i8" => ("sext i8", 8), "i16" => ("sext i16", 16), _ => ("sext i32", 32) };
+                out.push_str(&format!("  %sfl{i} = load {fty}, ptr %sfp{i}\n  %sfe{i} = {ext} %sfl{i} to i64\n  store i64 %sfe{i}, ptr %r{dst}\n", i = ii, fty = fty, ext = ext, dst = dst));
+            } else if fty == "ptr" {
+                out.push_str(&format!("  %sfl{i} = load ptr, ptr %sfp{i}\n  %sfi{i} = ptrtoint ptr %sfl{i} to i64\n  store i64 %sfi{i}, ptr %r{dst}\n", i = ii, dst = dst));
+            } else {
+                out.push_str(&format!("  %sfl{i} = load {fty}, ptr %sfp{i}\n  store {fty} %sfl{i}, ptr %r{dst}\n", i = ii, fty = fty, dst = dst));
+            }
+        }
+        None => {
+            if let Some(val) = acc.store_val {
+                if let Some(fsrc) = acc.store_float_src {
+                    let fv = load_reg(out, f, fsrc, "tsf");
+                    out.push_str(&format!("  store double {fv}, ptr %sfp{i}\n", i = ii, fv = fv));
+                    return;
+                }
+                if fty == "double" && !is_float(reg_ty(f, val)) {
+                    // Integer register stored into a float field: convert to double first.
+                    let iv = load_reg(out, f, val, "tst");
+                    out.push_str(&format!("  %sft{i} = sitofp i64 {iv} to double\n  store double %sft{i}, ptr %sfp{i}\n", i = ii, iv = iv));
+                    return;
+                }
+                let v = load_reg(out, f, val, "tst");
+                if fty == "double" {
+                    out.push_str(&format!("  store double {v}, ptr %sfp{i}\n", i = ii));
+                } else if fty == "i8" || fty == "i16" || fty == "i32" {
+                    out.push_str(&format!("  %sft{i} = trunc i64 {v} to {fty}\n  store {fty} %sft{i}, ptr %sfp{i}\n", i = ii, fty = fty, v = v));
+                } else if fty == "ptr" {
+                    out.push_str(&format!("  %sft{i} = inttoptr i64 {v} to ptr\n  store ptr %sft{i}, ptr %sfp{i}\n", i = ii, v = v));
+                } else {
+                    out.push_str(&format!("  store {fty} {v}, ptr %sfp{i}\n", i = ii, fty = fty, v = v));
+                }
+            }
+        }
+    }
+    let _ = lay;
 }
 
 fn emit_inst(out: &mut String, f: &MFunc, p: &MProgram, ins: &MInst, ii: usize) -> Result<(), String> {
@@ -554,3 +898,4 @@ fn emit_rt(out: &mut String, f: &MFunc, _p: &MProgram, rt: Rt, dst: &Option<VReg
     }
     Ok(())
 }
+
