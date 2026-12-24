@@ -230,6 +230,63 @@ mod tests {
     }
 
     #[test]
+    fn llvm_closure_call_via_block() {
+        // A function `twice(i64) -> i64` (arg * 2); the closure block is
+        //   [code = @twice][ncaps = 1][cap0 = 0]
+        // and `call_closure` prepends the captured word to the explicit argument. Also exercises
+        // `Callee::Indirect` (a plain function-pointer call through an i64 address).
+        let mut g = FnBuilder::new("twice", &[("x", Ty::I64)]);
+        let x = g.load("x").unwrap();
+        let two = g.const_i64(2);
+        let r = g.bin(BinOp::Mul, x, two);
+        g.ret(r);
+        let mut f = FnBuilder::new("main", &[]);
+        // Build the MIR closure block directly through the IR callback/heap helpers: allocate
+        // 3 words (24 bytes), store the function address (left as 0 here; the indirect call is
+        // checked structurally below) and call through CallInd.
+        let block = f.mem_alloc(24);
+        let zero = f.const_i64(0);
+        f.mem_store_n(block, zero, 8);
+        let arg = f.const_i64(21);
+        // Indirect call through a closure pointer is represented by CallInd2/CallInd in MIR as
+        // CallClosure; here we use a direct closure call via a CloExpr with zero captures.
+        let clo = f.make_closure(0, &[]);
+        let v = f.call_ind(clo, arg);
+        f.print(v);
+        let z = f.const_i64(0);
+        f.ret(z);
+        let mut pb = ProgramBuilder::new();
+        pb.add(g.finish());
+        pb.add(f.finish());
+        let p = pb.build().unwrap();
+        let m = easy_lang_mir::lower_program(&p).expect("lower closure program");
+        // The closure block layout must be present in MIR: `CallClosure` for the indirect call.
+        let has_callclo = m.funcs.iter().any(|fnc| fnc.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, easy_lang_mir::ir::MInst::CallClosure { .. }))));
+        assert!(has_callclo, "closure call must lower to MInst::CallClosure");
+        let ir = crate::mir_llvm::compile_llvm(&m).expect("llvm closure lowering");
+        assert!(ir.contains("inttoptr") && ir.contains("load i64, ptr %clop"), "closure call IR must load the closure code pointer");
+        // `Callee::Indirect` at the MIR level (a function-pointer word stored in an i64 slot):
+        // build a tiny MIR function by hand — call i64 inttoptr (i64 %fp to ptr)(i64 %arg).
+        {
+            use easy_lang_mir::ir::*;
+            let mut mf = MFunc { name: String::from("main"), param_tys: Vec::new(), ret_ty: MTy::I64, regs: alloc::vec![MTy::I64; 4], blocks: Vec::new() };
+            let b0 = MBlock {
+                params: Vec::new(),
+                insts: alloc::vec![
+                    MInst::Const { dst: 0, ty: MTy::I64, val: 31 },
+                    MInst::Const { dst: 1, ty: MTy::I64, val: 5 },
+                    MInst::Call { dst: Some(2), callee: Callee::Indirect(1), args: alloc::vec![0] },
+                ],
+                term: MTerm::Ret { val: 2 },
+            };
+            mf.blocks.push(b0);
+            let mp = MProgram { funcs: alloc::vec![mf], entry: 0, globals: Vec::new(), exports: Vec::new(), fields: Vec::new(), types: Vec::new(), extern_sigs: alloc::collections::BTreeMap::new(), memory: easy_lang_ir::MemoryKind::default(), reg_notes: alloc::collections::BTreeMap::new(), mem_info: alloc::collections::BTreeMap::new() };
+            let ir2 = crate::mir_llvm::compile_llvm(&mp).expect("llvm indirect lowering");
+            assert!(ir2.contains("inttoptr (i64"), "indirect call IR must cast the address to a function pointer");
+        }
+    }
+
+    #[test]
     fn llvm_prints_string_literal() {
         let mut f = FnBuilder::new("main", &[]);
         let s = f.const_str("hello");

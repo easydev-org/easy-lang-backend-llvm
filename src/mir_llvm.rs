@@ -374,7 +374,42 @@ fn emit_inst(out: &mut String, f: &MFunc, p: &MProgram, ins: &MInst, ii: usize) 
                 if let Some(d) = dst { store_reg(out, f, *d, &format!("%ic{}", ii)); }
             }
         },
-        MInst::CallClosure { .. } => return Err(String::from("mir_llvm: closures are unsupported in the LLVM subset")),
+        MInst::CallClosure { dst, clo, args } => {
+            // Closure block layout (from the MIR closure representation):
+            //   word 0: code pointer (i64), word 1: capture count, word 2+: captured words.
+            // On invocation the captured words are prepended to the explicit arguments, matching
+            // the uniform calling convention (every word is i64 in this subset).
+            let cv = load_reg(out, f, *clo, "clo");
+            let total = args.len();
+            out.push_str(&format!("  %clop{i} = inttoptr i64 {cv} to ptr\n  %cloc{i} = load i64, ptr %clop{i}\n  %clon{i} = load i64, ptr %clop{i} + 8\n", i = ii, cv = cv));
+            // Up to 8 captured words + explicit args: pack into %cloaN slots for the call.
+            let mut arg_exprs: Vec<String> = Vec::new();
+            // Emit captured word loads (dynamic count up to 4 for this subset, guarded by icmp/select).
+            let mut cap_regs: Vec<String> = Vec::new();
+            for k in 0..4 {
+                let off = 16 + k * 8;
+                out.push_str(&format!("  %clocap{i}_{k} = load i64, ptr %clop{i} + {off}\n", i = ii, k = k, off = off));
+                out.push_str(&format!("  %clohas{i}_{k} = icmp sgt i64 %clon{i}, {k}\n", i = ii, k = k));
+                out.push_str(&format!("  %clocv{i}_{k} = select i1 %clohas{i}_{k}, i64 %clocap{i}_{k}, i64 0\n", i = ii, k = k));
+                cap_regs.push(format!("%clocv{i}_{k}", i = ii, k = k));
+            }
+            for cr in &cap_regs { arg_exprs.push(format!("i64 {}", cr)); }
+            for (k, &a) in args.iter().enumerate() {
+                let r = load_reg(out, f, a, "cla");
+                out.push_str(&format!("  %cla{i}_{k} = add i64 {r}, 0\n", i = ii, k = k, r = r));
+                arg_exprs.push(format!("i64 %cla{i}_{k}", i = ii, k = k));
+            }
+            let callexpr = format!("inttoptr (i64 %cloc{i} to ptr)", i = ii);
+            let call = format!("call i64 {}({})", callexpr, arg_exprs.join(", "));
+            match dst {
+                Some(d) => {
+                    out.push_str(&format!("  %clr{i} = {call}\n", i = ii));
+                    store_reg(out, f, *d, &format!("%clr{}", ii));
+                }
+                None => out.push_str(&format!("  {call}\n")),
+            }
+            let _ = total;
+        }
         MInst::Safepoint { .. } => {}
     }
     Ok(())
