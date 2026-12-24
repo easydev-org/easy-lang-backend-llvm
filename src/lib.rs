@@ -506,6 +506,49 @@ mod tests {
     }
 
     #[test]
+    fn llvm_nested_named_aggregate_by_value() {
+        // Nested named aggregates are inlined by value: `Outer { tag: i64, inner: Inner { v: i64 } }`
+        // lowers to `%struct.Outer = type { i64, %struct.Inner }`, and `id(Outer) -> Outer` passes
+        // and returns the whole nested aggregate by value (no pointer word for the nested field).
+        use easy_lang_mir::ir::*;
+        let types = alloc::vec![
+            easy_lang_ir::TypeDef { id: 0, name: String::from("Inner"), kind: easy_lang_ir::TypeKind::Struct, base: None, ifaces: Vec::new(),
+                fields: alloc::vec![(String::from("v"), easy_lang_ir::TyRef::Scalar(Ty::I64))], methods: Vec::new(), is_ref: true },
+            easy_lang_ir::TypeDef { id: 1, name: String::from("Outer"), kind: easy_lang_ir::TypeKind::Struct, base: None, ifaces: Vec::new(),
+                fields: alloc::vec![(String::from("tag"), easy_lang_ir::TyRef::Scalar(Ty::I64)), (String::from("inner"), easy_lang_ir::TyRef::Named(0))], methods: Vec::new(), is_ref: true },
+        ];
+        let mut idf = MFunc { name: String::from("id"), param_tys: alloc::vec![MTy::I64], ret_ty: MTy::I64, regs: alloc::vec![MTy::I64], blocks: Vec::new() };
+        idf.blocks.push(MBlock { params: alloc::vec![0], insts: Vec::new(), term: MTerm::Ret { val: 0 } });
+        let mut mainf = MFunc { name: String::from("main"), param_tys: Vec::new(), ret_ty: MTy::I64, regs: alloc::vec![MTy::I64; 4], blocks: Vec::new() };
+        let mut notes: alloc::collections::BTreeMap<u16, alloc::collections::BTreeMap<u32, String>> = alloc::collections::BTreeMap::new();
+        let mut n1 = alloc::collections::BTreeMap::new();
+        n1.insert(0u32, String::from("agg:Outer"));
+        notes.insert(1u16, n1);
+        let mut n0 = alloc::collections::BTreeMap::new();
+        n0.insert(2u32, String::from("agg:Outer"));
+        notes.insert(0u16, n0);
+        let insts = alloc::vec![
+            MInst::Call { dst: Some(3), callee: Callee::Direct(1), args: alloc::vec![2] },
+            MInst::Const { dst: 1, ty: MTy::I64, val: 0 },
+        ];
+        mainf.blocks.push(MBlock { params: Vec::new(), insts, term: MTerm::Ret { val: 1 } });
+        let prog = MProgram { funcs: alloc::vec![mainf, idf], entry: 0, globals: Vec::new(), exports: Vec::new(), fields: alloc::vec![String::from("tag"), String::from("inner"), String::from("v")], types, extern_sigs: alloc::collections::BTreeMap::new(), memory: easy_lang_ir::MemoryKind::default(), reg_notes: notes, mem_info: alloc::collections::BTreeMap::new(), default_args: alloc::collections::BTreeMap::new(), type_fields: alloc::collections::BTreeMap::new() };
+        let ir = crate::mir_llvm::compile_llvm(&prog).expect("llvm nested by value");
+        assert!(ir.contains("%struct.Outer = type { i64, %struct.Inner }"), "nested aggregate inlined by value; IR header:\n{}", ir.lines().take(30).collect::<std::vec::Vec<_>>().join("\n"));
+        assert!(ir.contains("define %struct.Outer @f1(%struct.Outer %p0)"), "nested aggregate passed/returned by value");
+        assert!(ir.contains("call %struct.Outer @f1(%struct.Outer %cagg0"), "call passes nested aggregate by value");
+        let dir = format!("/tmp/ebllvm_nestbyval_{}", std::process::id());
+        std::fs::create_dir_all(&dir).unwrap();
+        let ll = format!("{dir}/a.ll");
+        std::fs::write(&ll, &ir).unwrap();
+        let bin = format!("{dir}/a.out");
+        let c = std::process::Command::new("clang").args(["-O1", "-Wno-override-module", &ll, "-o", &bin]).output().unwrap();
+        assert!(c.status.success(), "clang failed on nested by-value IR: {}\n{}", String::from_utf8_lossy(&c.stderr), ir);
+        let o = std::process::Command::new(&bin).output().unwrap();
+        assert!(o.status.success(), "nested by-value binary failed");
+    }
+
+    #[test]
     fn llvm_nested_named_aggregate_layout() {
         // Nested named aggregate field: an outer struct `Outer` has a `inner` field typed by a
         // named `Inner` TypeDef (`TyRef::Named(1)`). The typed layout emits `%struct.Outer` with
@@ -543,7 +586,7 @@ mod tests {
         });
         let m = easy_lang_mir::lower_program(&p).expect("lower nested aggregate");
         let ir = crate::mir_llvm::compile_llvm(&m).expect("llvm nested aggregate");
-        assert!(ir.contains("%struct.Outer = type { i64, %struct.Inner* }"), "nested named field typed as pointer to %struct.Inner; IR header:\n{}", ir.lines().take(30).collect::<std::vec::Vec<_>>().join("\n"));
+        assert!(ir.contains("%struct.Outer = type { i64, %struct.Inner }"), "nested named field inlined as %struct.Inner; IR header:\n{}", ir.lines().take(30).collect::<std::vec::Vec<_>>().join("\n"));
         assert!(ir.contains("%struct.Inner = type { i64 }"), "nested type layout emitted");
         assert!(ir.contains("getelementptr inbounds %struct.Outer, ptr %agg"), "outer typed GEP");
         let dir = format!("/tmp/ebllvm_nested_{}", std::process::id());

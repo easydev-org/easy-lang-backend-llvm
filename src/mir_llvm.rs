@@ -82,15 +82,21 @@ fn aggregate_layouts_rec(p: &MProgram, seen: &mut Vec<String>) -> alloc::collect
                 easy_lang_ir::TyRef::Scalar(easy_lang_ir::Ty::I32) => String::from("i32"),
                 easy_lang_ir::TyRef::Scalar(easy_lang_ir::Ty::Str) | easy_lang_ir::TyRef::Scalar(easy_lang_ir::Ty::Unit) | easy_lang_ir::TyRef::Scalar(_) => String::from("i64"),
                 easy_lang_ir::TyRef::Named(other_id) => {
-                    // Nested named aggregate: a pointer word to the nested aggregate's own typed
-                    // layout (`%struct.<Nested>*`) keeps the cross-function/nested reference typed.
+                    // Nested named aggregate: inline by value as its own `%struct.<Nested>` type
+                    // (so nested fields are part of the enclosing aggregate and travel by value
+                    // with it across function calls).
                     if let Some(other) = p.types.iter().find(|t| t.id == *other_id) {
-                        alloc::format!("%struct.{}*", ll_safe(&other.name))
+                        alloc::format!("%struct.{}", ll_safe(&other.name))
                     } else { String::from("ptr") }
                 }
                 _ => String::from("i64"),
             };
-            let (sz, align) = match ll.as_str() { "i8" => (1u32, 1u32), "i16" => (2, 2), "i32" => (4, 4), "double" | "ptr" => (8, 8), _ => (8, 8) };
+            let (sz, align): (u32, u32) = if let Some(nm) = ll.strip_prefix("%struct.") {
+                // Nested inline struct: size from its computed layout (or fallback word size).
+                out.get(nm).map(|l| (l.size, 8)).unwrap_or((8, 8))
+            } else {
+                match ll.as_str() { "i8" => (1u32, 1u32), "i16" => (2, 2), "i32" => (4, 4), "double" | "ptr" => (8, 8), _ => (8, 8) }
+            };
             let aligned_off = (off + align - 1) & !(align - 1);
             fields.insert(fname.clone(), (ll.clone(), aligned_off));
             order.push((fname.clone(), ll.clone(), aligned_off));
@@ -129,6 +135,15 @@ struct TypedAccess {
     /// For a store into a double field whose word came from a float->int cast: the original
     /// double register (stored directly, avoiding a lossy round-trip).
     store_float_src: Option<VReg>,
+    /// Field path from the root aggregate (`[field]` for a direct field, `[f1, f2, ...]` for a
+    /// field reached through inline nested named aggregates).
+    path: Vec<u32>,
+}
+
+impl TypedAccess {
+    fn direct(raw: VReg, ty: String, field: u32, fty: String, val: Option<VReg>, store_val: Option<VReg>, store_float_src: Option<VReg>) -> TypedAccess {
+        TypedAccess { raw, ty, field, fty, val, store_val, store_float_src, path: alloc::vec![field] }
+    }
 }
 
 struct TypedPlan {
@@ -308,12 +323,7 @@ fn build_typed_plan(f: &MFunc, p: &MProgram, fi: usize) -> TypedPlan {
             for (w, load, val, key) in accs {
                 let lay = &layouts[&tname];
                 let (fty, _off) = match lay.order.get(*w as usize) { Some((_, ty, off)) => (ty.clone(), *off), None => continue };
-                plan.accesses.insert(*key, TypedAccess {
-                    raw: *root, ty: tname.clone(), field: *w, fty: fty.clone(),
-                    val: if *load { Some(*val) } else { None },
-                    store_val: if *load { None } else { Some(*val) },
-                    store_float_src: if !*load && fty == "double" { float_cast_src.get(val).copied() } else { None },
-                });
+                plan.accesses.insert(*key, TypedAccess::direct(*root, tname.clone(), *w, fty.clone(), if *load { Some(*val) } else { None }, if *load { None } else { Some(*val) }, if !*load && fty == "double" { float_cast_src.get(val).copied() } else { None }));
             }
         }
     }
@@ -354,13 +364,7 @@ fn build_typed_plan(f: &MFunc, p: &MProgram, fi: usize) -> TypedPlan {
                 plan.allocs.entry(root).or_insert_with(|| String::from(tname));
                 plan.reg_root.entry(base).or_insert(root);
                 plan.reg_root.entry(root).or_insert(root);
-                plan.accesses.insert((bi, ii), TypedAccess {
-                    raw: root, ty: String::from(tname), field: fidx,
-                    fty: ty_override.unwrap_or(fty),
-                    val: if load { Some(val) } else { None },
-                    store_val: if load { None } else { Some(val) },
-                    store_float_src: None,
-                });
+                plan.accesses.insert((bi, ii), TypedAccess::direct(root, String::from(tname), fidx, ty_override.unwrap_or(fty), if load { Some(val) } else { None }, if load { None } else { Some(val) }, None));
             }
         }
     }
@@ -416,12 +420,7 @@ fn build_typed_plan(f: &MFunc, p: &MProgram, fi: usize) -> TypedPlan {
                     let root = plan.reg_root.get(&gb).copied().unwrap_or(gb);
                     plan.allocs.entry(root).or_insert_with(|| tn.clone());
                     plan.reg_root.entry(gb).or_insert(root);
-                    plan.accesses.insert((bi, ii), TypedAccess {
-                        raw: root, ty: tn, field: fidx, fty: fty.clone(),
-                        val: if load { Some(val) } else { None },
-                        store_val: if load { None } else { Some(val) },
-                        store_float_src: None,
-                    });
+                    plan.accesses.insert((bi, ii), TypedAccess::direct(root, tn, fidx, fty.clone(), if load { Some(val) } else { None }, if load { None } else { Some(val) }, None));
                 }
             }
         }
@@ -702,7 +701,28 @@ fn emit_typed_access(out: &mut String, plan: &TypedPlan, layouts: &alloc::collec
     let lay = match layouts.get(&acc.ty) { Some(l) => l, None => return };
     let safe: String = acc.ty.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
     let fty = acc.fty.as_str();
-    out.push_str(&format!("  %sfp{i} = getelementptr inbounds %struct.{safe}, ptr %agg{root}, i32 0, i32 {field}\n", i = ii, root = acc.raw, field = acc.field));
+    // Resolve the field pointer: a direct field is one GEP off the aggregate root; a nested
+    // inline aggregate path walks each named struct level with chained GEPs and the final GEP
+    // produces `%sfp<ii>` for the leaf field.
+    if acc.path.len() > 1 {
+        let mut cur = alloc::format!("%agg{}", acc.raw);
+        let mut cur_ty = acc.ty.clone();
+        let last = acc.path.len() - 1;
+        for (pi, &fidx) in acc.path.iter().enumerate() {
+            let s2 = ll_safe(&cur_ty);
+            let name = if pi == last { alloc::format!("%sfp{}", ii) } else { alloc::format!("%sfp{}_{}", ii, pi) };
+            out.push_str(&format!("  {} = getelementptr inbounds %struct.{}, ptr {}, i32 0, i32 {}\n", name, s2, cur, fidx));
+            cur = name;
+            if pi < last {
+                let lay2 = match layouts.get(&cur_ty) { Some(l) => l, None => return };
+                if let Some((_, nty, _)) = lay2.order.get(fidx as usize) {
+                    if let Some(nm) = nty.strip_prefix("%struct.") { cur_ty = String::from(nm); }
+                }
+            }
+        }
+    } else {
+        out.push_str(&format!("  %sfp{i} = getelementptr inbounds %struct.{safe}, ptr %agg{root}, i32 0, i32 {field}\n", i = ii, root = acc.raw, field = acc.field, safe = safe));
+    }
     match acc.val {
         Some(dst) => {
             // A load's destination register may be declared i64 even for a float field; the
@@ -719,6 +739,11 @@ fn emit_typed_access(out: &mut String, plan: &TypedPlan, layouts: &alloc::collec
                 out.push_str(&format!("  %sfl{i} = load {fty}, ptr %sfp{i}\n  %sfe{i} = {ext} %sfl{i} to i64\n  store i64 %sfe{i}, ptr %r{dst}\n", i = ii, fty = fty, ext = ext, dst = dst));
             } else if fty.ends_with('*') || fty == "ptr" {
                 out.push_str(&format!("  %sfl{i} = load ptr, ptr %sfp{i}\n  %sfi{i} = ptrtoint ptr %sfl{i} to i64\n  store i64 %sfi{i}, ptr %r{dst}\n", i = ii, dst = dst));
+            } else if let Some(nm) = fty.strip_prefix("%struct.") {
+                // Nested inline aggregate loaded as a value: spill it into a temporary slot and
+                // yield the slot address as the i64 handle word (matching the runtime layout
+                // where a nested aggregate reference is pointer-word).
+                out.push_str(&format!("  %sfl{i} = load {fty}, ptr %sfp{i}\n  %sfa{i} = alloca {fty}\n  store {fty} %sfl{i}, ptr %sfa{i}\n  %sfi{i} = ptrtoint ptr %sfa{i} to i64\n  store i64 %sfi{i}, ptr %r{dst}\n", i = ii, fty = fty, dst = dst));
             } else {
                 out.push_str(&format!("  %sfl{i} = load {fty}, ptr %sfp{i}\n  store {fty} %sfl{i}, ptr %r{dst}\n", i = ii, fty = fty, dst = dst));
             }
@@ -743,6 +768,16 @@ fn emit_typed_access(out: &mut String, plan: &TypedPlan, layouts: &alloc::collec
                     out.push_str(&format!("  %sft{i} = trunc i64 {v} to {fty}\n  store {fty} %sft{i}, ptr %sfp{i}\n", i = ii, fty = fty, v = v));
                 } else if fty.ends_with('*') || fty == "ptr" {
                     out.push_str(&format!("  %sft{i} = inttoptr i64 {v} to ptr\n  store ptr %sft{i}, ptr %sfp{i}\n", i = ii, v = v));
+                } else if let Some(nm) = fty.strip_prefix("%struct.") {
+                    // Store into an inline nested aggregate: when the value register is a known
+                    // aggregate root of the same type, copy its `%agg` slot; otherwise zero-init.
+                    let nested_type = alloc::string::String::from(nm);
+                    let src = plan.reg_root.get(&val).and_then(|r| plan.allocs.get(r)).filter(|t| **t == nested_type).and_then(|_| plan.reg_root.get(&val).copied());
+                    if let Some(r) = src {
+                        out.push_str(&format!("  %sfs{i} = load {fty}, ptr %agg{r}\n  store {fty} %sfs{i}, ptr %sfp{i}\n", i = ii, fty = fty, r = r));
+                    } else {
+                        out.push_str(&format!("  store {fty} zeroinitializer, ptr %sfp{i}\n", i = ii, fty = fty));
+                    }
                 } else {
                     out.push_str(&format!("  store {fty} {v}, ptr %sfp{i}\n", i = ii, fty = fty, v = v));
                 }
