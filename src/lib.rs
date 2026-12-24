@@ -652,6 +652,53 @@ mod tests {
     }
 
     #[test]
+    fn llvm_local_reg_note_typed_aggregate() {
+        // Register-level semantic type note on a *local* register (`agg:P` on a non-parameter
+        // register, e.g. a local aggregate variable): it gets its own `%agg` SROA slot and is
+        // passed by value as `%struct.P` at the call site even without field access.
+        use easy_lang_mir::ir::*;
+        let types = alloc::vec![easy_lang_ir::TypeDef {
+            id: 0, name: String::from("P"), kind: easy_lang_ir::TypeKind::Struct,
+            base: None, ifaces: Vec::new(),
+            fields: alloc::vec![
+                (String::from("x"), easy_lang_ir::TyRef::Scalar(Ty::I64)),
+                (String::from("y"), easy_lang_ir::TyRef::Scalar(Ty::I64)),
+            ],
+            methods: Vec::new(), is_ref: true,
+        }];
+        // id(p: P) -> P : returns parameter unchanged (note on param 0).
+        let mut id = MFunc { name: String::from("id"), param_tys: alloc::vec![MTy::I64], ret_ty: MTy::I64, regs: alloc::vec![MTy::I64], blocks: Vec::new() };
+        id.blocks.push(MBlock { params: alloc::vec![0], insts: Vec::new(), term: MTerm::Ret { val: 0 } });
+        // main: a local register (r2) noted `agg:P` (filled by a callee), then passed to id.
+        let mut mainf = MFunc { name: String::from("main"), param_tys: Vec::new(), ret_ty: MTy::I64, regs: alloc::vec![MTy::I64; 8], blocks: Vec::new() };
+        let insts = alloc::vec![
+            // r2 is a local register noted `agg:P` (its %agg2 slot is zero-initialised); passing it
+            // to id must lower to a by-value `%struct.P` argument.
+            MInst::Call { dst: Some(3), callee: Callee::Direct(1), args: alloc::vec![2] },
+            MInst::Const { dst: 4, ty: MTy::I64, val: 0 },
+        ];
+        mainf.blocks.push(MBlock { params: Vec::new(), insts, term: MTerm::Ret { val: 4 } });
+        let mut notes: alloc::collections::BTreeMap<u16, alloc::collections::BTreeMap<u32, String>> = alloc::collections::BTreeMap::new();
+        let mut idnotes = alloc::collections::BTreeMap::new();
+        idnotes.insert(0u32, String::from("agg:P"));
+        notes.insert(1u16, idnotes);
+        let mut mainnotes = alloc::collections::BTreeMap::new();
+        mainnotes.insert(2u32, String::from("agg:P"));
+        notes.insert(0u16, mainnotes);
+        let prog = MProgram { funcs: alloc::vec![mainf, id], entry: 0, globals: Vec::new(), exports: Vec::new(), fields: alloc::vec![String::from("x"), String::from("y")], types, extern_sigs: alloc::collections::BTreeMap::new(), memory: easy_lang_ir::MemoryKind::default(), reg_notes: notes, mem_info: alloc::collections::BTreeMap::new(), default_args: alloc::collections::BTreeMap::new() };
+        let ir = crate::mir_llvm::compile_llvm(&prog).expect("llvm local note aggregate");
+        assert!(ir.contains("%agg2 = alloca %struct.P"), "local noted register must get a %struct.P SROA slot; IR:\n{}", ir);
+        assert!(ir.contains("call %struct.P @f1(%struct.P %cagg0"), "local noted aggregate passed by value; IR:\n{}", ir);
+        let dir = format!("/tmp/ebllvm_localnote_{}", std::process::id());
+        std::fs::create_dir_all(&dir).unwrap();
+        let ll = format!("{dir}/a.ll");
+        std::fs::write(&ll, &ir).unwrap();
+        let bin = format!("{dir}/a.out");
+        let c = std::process::Command::new("clang").args(["-O1", "-Wno-override-module", &ll, "-o", &bin]).output().unwrap();
+        assert!(c.status.success(), "clang failed on local-note aggregate IR: {}\n{}", String::from_utf8_lossy(&c.stderr), ir);
+    }
+
+    #[test]
     fn llvm_typed_aggregate_sroa_layout() {
         // Typed aggregate lowering driven by IR `p.types` metadata: a struct with i64 + double
         // fields is laid out as a native LLVM `%struct.P` and field access uses typed

@@ -333,10 +333,11 @@ fn build_typed_plan(f: &MFunc, p: &MProgram, fi: usize) -> TypedPlan {
             }
         }
     }
-    // Register-level semantic type notes (`MProgram::reg_notes`): a parameter noted as
-    // `agg:<Type>` (from the frontend's declared parameter type) is a by-value aggregate even
-    // when the callee never accesses a field; the note also seeds the `%agg` SROA slot so the
-    // callee can spill the `%struct.T` parameter and generic code can use its address.
+    // Register-level semantic type notes (`MProgram::reg_notes`): any register noted as
+    // `agg:<Type>` (a parameter from the frontend's declared type, a local aggregate variable, or
+    // a return register) is a by-value aggregate even when the function never accesses a field;
+    // the note also seeds the `%agg` SROA slot so the `%struct.T` value can be spilled and its
+    // address used by generic code.
     if let Some(notes) = p.reg_notes.get(&(fi as u16)) {
         if let Some(b0) = f.blocks.first() {
             for (k, &pr) in b0.params.iter().enumerate() {
@@ -351,16 +352,24 @@ fn build_typed_plan(f: &MFunc, p: &MProgram, fi: usize) -> TypedPlan {
                 }
             }
         }
-        // A return register noted `agg:<Type>` (callee returns a value it received/created
-        // without field access) returns `%struct.T` by value.
+        // Local aggregate variables / temporaries noted `agg:<Type>`: give each its own `%agg`
+        // SROA slot and root mapping so call-site passing, return and generic code see a typed
+        // aggregate (the register still holds the slot's address word).
+        for (&reg, note) in notes {
+            if let Some(tn) = note.strip_prefix("agg:") {
+                if layouts.contains_key(tn) {
+                    plan.allocs.entry(reg).or_insert_with(|| String::from(tn));
+                    plan.reg_root.entry(reg).or_insert(reg);
+                }
+            }
+        }
+        // A return register noted `agg:<Type>` returns `%struct.T` by value.
         for b in &f.blocks {
             if let MTerm::Ret { val } = &b.term {
                 if let Some(note) = notes.get(&(*val as u32)) {
                     if let Some(tn) = note.strip_prefix("agg:") {
                         if layouts.contains_key(tn) {
                             plan.ret_type = Some(String::from(tn));
-                            plan.allocs.entry(*val).or_insert_with(|| String::from(tn));
-                            plan.reg_root.entry(*val).or_insert(*val);
                         }
                     }
                 }
@@ -439,8 +448,30 @@ pub fn compile_llvm(p: &MProgram) -> Result<String, String> {
 }
 
 fn emit_func(out: &mut String, fi: usize, f: &MFunc, p: &MProgram) -> Result<(), String> {
-    let plan = build_typed_plan(f, p, fi);
+    let mut plan = build_typed_plan(f, p, fi);
     let layouts = aggregate_layouts(p);
+    // Aggregate-returning direct calls: give the destination register an `%agg` slot of the
+    // callee's return type when it does not already have one (e.g. a plain temporary receiving
+    // a `%struct.T` return), so the call result can be spilled and its handle stored.
+    {
+        let mut add: Vec<(VReg, String)> = Vec::new();
+        for b in &f.blocks {
+            for ins in &b.insts {
+                if let MInst::Call { dst: Some(d), callee: Callee::Direct(t), .. } = ins {
+                    let tf = &p.funcs[*t as usize];
+                    let tplan = build_typed_plan(tf, p, *t as usize);
+                    if let Some(tn) = tplan.ret_type {
+                        let root = plan.reg_root.get(d).copied().unwrap_or(*d);
+                        if !plan.allocs.contains_key(&root) { add.push((root, tn)); }
+                    }
+                }
+            }
+        }
+        for (root, tn) in add {
+            plan.allocs.entry(root).or_insert_with(|| tn.clone());
+            plan.reg_root.entry(root).or_insert(root);
+        }
+    }
     let params: Vec<String> = f.param_tys.iter().enumerate().map(|(i, t)| {
         if let Some(tn) = plan.param_types.get(&i) {
             format!("%struct.{} %p{}", ll_safe(tn), i)
