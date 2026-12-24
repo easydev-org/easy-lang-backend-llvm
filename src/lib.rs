@@ -38,6 +38,8 @@ mod tests {
     extern crate std;
     use std::string::String;
     use std::format;
+    #[allow(unused_imports)]
+    use std::vec::Vec;
     use easy_lang_ir::*;
 
     fn program_ir(p: &Program) -> String {
@@ -117,6 +119,114 @@ mod tests {
         let p = pb.build().unwrap();
         let out = run_via_clang(&p, "strops");
         assert_eq!(out.trim(), "abcd!\n42\n124\n7", "llvm backend string ops");
+    }
+
+    #[test]
+    fn llvm_float_ops() {
+        // print(1.5 + 2.25), print(10.0 / 4.0), print(f64(float(3) + 0.5)), print(2.0 + 3.0 * 4.0)
+        let mut f = FnBuilder::new("main", &[]);
+        let a = f.const_f64(1.5);
+        let b = f.const_f64(2.25);
+        let sum = f.bin(BinOp::Add, a, b);
+        f.print(sum);
+        let ten = f.const_f64(10.0);
+        let four = f.const_f64(4.0);
+        let q = f.bin(BinOp::Div, ten, four);
+        f.print(q);
+        let three = f.const_i64(3);
+        let threef = f.builtin(easy_lang_ir::B::ToDouble, &[three], Ty::F64);
+        let half = f.const_f64(0.5);
+        let mixed = f.bin(BinOp::Add, threef, half);
+        f.print(mixed);
+        let two = f.const_f64(2.0);
+        let fourb = f.const_f64(4.0);
+        let prod = f.bin(BinOp::Mul, b, fourb);
+        let tot = f.bin(BinOp::Add, two, prod);
+        f.print(tot);
+        let z = f.const_i64(0);
+        f.ret(z);
+        let mut pb = ProgramBuilder::new();
+        pb.add(f.finish());
+        let p = pb.build().unwrap();
+        let out = run_via_clang(&p, "floatops");
+        let vals: std::vec::Vec<&str> = out.trim().lines().collect();
+        assert_eq!(vals.len(), 4, "llvm float ops line count: {out:?}");
+        assert!((vals[0].parse::<f64>().unwrap() - 3.75).abs() < 1e-9, "float add: {}", vals[0]);
+        assert!((vals[1].parse::<f64>().unwrap() - 2.5).abs() < 1e-9, "float div: {}", vals[1]);
+        assert!((vals[2].parse::<f64>().unwrap() - 3.5).abs() < 1e-9, "int->float cast: {}", vals[2]);
+        assert!((vals[3].parse::<f64>().unwrap() - 11.0).abs() < 1e-9, "precedence: {}", vals[3]);
+    }
+
+    #[test]
+    fn llvm_float_cmp_and_branch() {
+        // if (1.5 < 2.0) print(11) else print(22); print(float(7) > 6.5)
+        let mut f = FnBuilder::new("main", &[]);
+        let a = f.const_f64(1.5);
+        let b = f.const_f64(2.0);
+        let lt = f.bin(BinOp::Lt, a, b);
+        let eleven = f.const_i64(11);
+        let twentytwo = f.const_i64(22);
+        let sel = f.select(lt, eleven, twentytwo);
+        f.print(sel);
+        let seven = f.const_i64(7);
+        let sevenf = f.builtin(easy_lang_ir::B::ToDouble, &[seven], Ty::F64);
+        let sixhalf = f.const_f64(6.5);
+        let gt = f.bin(BinOp::Gt, sevenf, sixhalf);
+        f.print(gt);
+        let z = f.const_i64(0);
+        f.ret(z);
+        let mut pb = ProgramBuilder::new();
+        pb.add(f.finish());
+        let p = pb.build().unwrap();
+        let out = run_via_clang(&p, "floatcmp");
+        assert_eq!(out.trim(), "11\ntrue", "llvm float cmp/branch");
+    }
+
+    #[test]
+    fn llvm_raw_memory_load_store() {
+        // p = alloc(16); store i64 42 at p; store i32 7 at p+8; print(load(p)); print(load32(p+8)); print(load8(p+9))
+        let mut f = FnBuilder::new("main", &[]);
+        let n = f.const_i64(16);
+        let p = f.mem_alloc(n);
+        let v = f.const_i64(42);
+        f.mem_store_n(p, v, 8);
+        let eight = f.const_i64(8);
+        let p8 = f.bin(BinOp::Add, p, eight);
+        let seven = f.const_i64(7);
+        f.mem_store_n(p8, seven, 4);
+        let l1 = f.mem_load_n(p, 8);
+        f.print(l1);
+        let l2 = f.mem_load_n(p8, 4);
+        f.print(l2);
+        let z = f.const_i64(0);
+        f.ret(z);
+        let mut pb = ProgramBuilder::new();
+        pb.add(f.finish());
+        let p = pb.build().unwrap();
+        let out = run_via_clang(&p, "rawmem");
+        assert_eq!(out.trim(), "42\n7", "llvm raw memory load/store");
+    }
+
+    #[test]
+    fn llvm_agg_field_access() {
+        // agg = new_agg([10, 32]); print(agg[0]); print(agg[1])
+        let mut f = FnBuilder::new("main", &[]);
+        let a = f.const_i64(10);
+        let b = f.const_i64(32);
+        let agg = f.new_agg(&[a, b]);
+        let zero = f.const_i64(0);
+        let one = f.const_i64(1);
+        let e0 = f.agg_get(agg, zero);
+        let e1 = f.agg_get(agg, one);
+        f.print(e0);
+        f.print(e1);
+        let z = f.const_i64(0);
+        f.ret(z);
+        let mut pb = ProgramBuilder::new();
+        pb.add(f.finish());
+        let p = pb.build().unwrap();
+        let out = run_via_clang(&p, "agg");
+        assert_eq!(out.trim(), "10\n32", "llvm aggregate field access");
     }
 
     #[test]

@@ -40,6 +40,9 @@ pub fn compile_llvm(p: &MProgram) -> Result<String, String> {
     out.push_str("@__fmt_i64_nl = private unnamed_addr constant [4 x i8] c\"%ld\\00\"\n");
     out.push_str("@__fmt_f64 = private unnamed_addr constant [4 x i8] c\"%f\\0A\\00\"\n");
     out.push_str("@__fmt_str = private unnamed_addr constant [4 x i8] c\"%s\\0A\\00\"\n");
+    out.push_str("@__fmt_str_plain = private unnamed_addr constant [3 x i8] c\"%s\\00\"\n");
+    out.push_str("@__str_true = private unnamed_addr constant [5 x i8] c\"true\\00\"\n");
+    out.push_str("@__str_false = private unnamed_addr constant [6 x i8] c\"false\\00\"\n");
     out.push_str("declare i32 @printf(ptr, ...)\n");
     out.push_str("declare i64 @strlen(ptr)\n");
     out.push_str("declare i32 @strcmp(ptr, ptr)\n");
@@ -279,17 +282,42 @@ fn emit_inst(out: &mut String, f: &MFunc, p: &MProgram, ins: &MInst, ii: usize) 
             out.push_str(&format!("  %gs{} = mul i64 {}, {}\n  %ga{} = add i64 {}, %gs{}\n  store i64 %ga{}, ptr %r{}\n", ii, iv, scale, ii, bv, ii, ii, dst));
         }
         MInst::Load { dst, ty, addr } => {
-            if is_float(*ty) {
-                return Err(String::from("mir_llvm: raw memory float load/store unsupported"));
-            }
             let av = load_reg(out, f, *addr, "la");
+            let av = if matches!(ty, MTy::I8) {
+                out.push_str(&format!("  %lp{i} = inttoptr i64 {av} to ptr\n  %lv{i} = load i8, ptr %lp{i}\n  %le{i} = sext i8 %lv{i} to i64\n  store i64 %le{i}, ptr %r{dst}\n", i = ii, av = av, dst = dst));
+                return Ok(());
+            } else if matches!(ty, MTy::I16) {
+                out.push_str(&format!("  %lp{i} = inttoptr i64 {av} to ptr\n  %lv{i} = load i16, ptr %lp{i}\n  %le{i} = sext i16 %lv{i} to i64\n  store i64 %le{i}, ptr %r{dst}\n", i = ii, av = av, dst = dst));
+                return Ok(());
+            } else if matches!(ty, MTy::I32) {
+                out.push_str(&format!("  %lp{i} = inttoptr i64 {av} to ptr\n  %lv{i} = load i32, ptr %lp{i}\n  %le{i} = sext i32 %lv{i} to i64\n  store i64 %le{i}, ptr %r{dst}\n", i = ii, av = av, dst = dst));
+                return Ok(());
+            } else if is_float(*ty) {
+                // raw 64-bit float load into a double slot
+                out.push_str(&format!("  %lp{i} = inttoptr i64 {av} to ptr\n  %lv{i} = load double, ptr %lp{i}\n  store double %lv{i}, ptr %r{dst}\n", i = ii, av = av, dst = dst));
+                return Ok(());
+            } else { av };
             out.push_str(&format!("  %lp{i} = inttoptr i64 {av} to ptr\n  %lv{i} = load i64, ptr %lp{i}\n  store i64 %lv{i}, ptr %r{dst}\n", i = ii, av = av, dst = dst));
         }
         MInst::Store { ty, addr, val } => {
-            if is_float(*ty) {
-                return Err(String::from("mir_llvm: raw memory float load/store unsupported"));
-            }
             let av = load_reg(out, f, *addr, "sta");
+            if matches!(ty, MTy::I8) {
+                let vv = load_reg(out, f, *val, "stv");
+                out.push_str(&format!("  %sp{i} = inttoptr i64 {av} to ptr\n  %st{i} = trunc i64 {vv} to i8\n  store i8 %st{i}, ptr %sp{i}\n", i = ii, av = av, vv = vv));
+                return Ok(());
+            } else if matches!(ty, MTy::I16) {
+                let vv = load_reg(out, f, *val, "stv");
+                out.push_str(&format!("  %sp{i} = inttoptr i64 {av} to ptr\n  %st{i} = trunc i64 {vv} to i16\n  store i16 %st{i}, ptr %sp{i}\n", i = ii, av = av, vv = vv));
+                return Ok(());
+            } else if matches!(ty, MTy::I32) {
+                let vv = load_reg(out, f, *val, "stv");
+                out.push_str(&format!("  %sp{i} = inttoptr i64 {av} to ptr\n  %st{i} = trunc i64 {vv} to i32\n  store i32 %st{i}, ptr %sp{i}\n", i = ii, av = av, vv = vv));
+                return Ok(());
+            } else if is_float(*ty) {
+                let vv = load_reg(out, f, *val, "stv");
+                out.push_str(&format!("  %sp{i} = inttoptr i64 {av} to ptr\n  store double {vv}, ptr %sp{i}\n", i = ii, av = av, vv = vv));
+                return Ok(());
+            }
             let vv = load_reg(out, f, *val, "stv");
             out.push_str(&format!("  %sp{i} = inttoptr i64 {av} to ptr\n  store i64 {vv}, ptr %sp{i}\n", i = ii, av = av, vv = vv));
         }
@@ -441,6 +469,20 @@ fn emit_rt(out: &mut String, f: &MFunc, _p: &MProgram, rt: Rt, dst: &Option<VReg
             let v = load_reg(out, f, a, "ab");
             out.push_str(&format!("  %abz{i} = icmp slt i64 {v}, 0\n  %abn{i} = sub i64 0, {v}\n  %abv{i} = select i1 %abz{i}, i64 %abn{i}, i64 {v}\n", i = ii, v = v));
             if let Some(d) = dst { store_reg(out, f, *d, &format!("%abv{}", ii)); }
+        }
+        Rt::PrintBool => {
+            // Print `true`/`false` like the reference interpreter.
+            let a = args.first().copied().ok_or_else(|| String::from("mir_llvm: PrintBool arity"))?;
+            let v = load_reg(out, f, a, "pb");
+            out.push_str(&format!("  %pbz{i} = icmp ne i64 {v}, 0\n  %pbb{i} = select i1 %pbz{i}, ptr @__str_true, ptr @__str_false\n  %pbr{i} = call i32 (ptr, ...) @printf(ptr @__fmt_str_plain, ptr %pbb{i})\n", i = ii, v = v));
+            ret0(out, dst);
+        }
+        Rt::ToDouble => {
+            // `(v) -> f64`: integer-to-float conversion (the input is an i64 slot).
+            let a = args.first().copied().ok_or_else(|| String::from("mir_llvm: ToDouble arity"))?;
+            let v = load_reg(out, f, a, "td");
+            out.push_str(&format!("  %tdv{i} = sitofp i64 {v} to double\n", i = ii, v = v));
+            if let Some(d) = dst { store_reg(out, f, *d, &format!("%tdv{}", ii)); }
         }
         Rt::StringLen => {
             let a = args.first().copied().ok_or_else(|| String::from("mir_llvm: StringLen arity"))?;
