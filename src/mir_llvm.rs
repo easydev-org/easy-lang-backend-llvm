@@ -20,6 +20,10 @@
 //!     lowers record/object field writes and reads on recognised allocation roots to typed
 //!     `getelementptr`/`load`/`store` through a dedicated `%agg` SROA slot (typed field widths
 //!     and double fields preserved); untyped aggregates keep the generic word-memory lowering.
+//!     Cross-function aggregates: a struct/record parameter whose type is recognised from the
+//!     function's typed plan is passed and returned BY VALUE as `%struct.T` (the callee spills
+//!     the value into its own `%agg` SROA slot; callers load their aggregate into `%struct.T`
+//!     at the call site and store returned structs into their own slot).
 //!     Any construct outside this documented subset returns an error (never wrong code).
 
 use alloc::format;
@@ -132,6 +136,12 @@ struct TypedPlan {
     raws: usize,
     /// Allocation register -> named aggregate type.
     allocs: alloc::collections::BTreeMap<VReg, String>,
+    /// Every register that aliases an aggregate root (`reg -> root`).
+    reg_root: alloc::collections::BTreeMap<VReg, VReg>,
+    /// Named aggregate type of each aggregate parameter (by parameter index).
+    param_types: alloc::collections::BTreeMap<usize, String>,
+    /// Named aggregate type returned by this function, when the return value is an aggregate.
+    ret_type: Option<String>,
     /// (block, inst index) -> typed access.
     accesses: alloc::collections::BTreeMap<(usize, usize), TypedAccess>,
 }
@@ -140,7 +150,7 @@ struct TypedPlan {
 /// `p.fields` metadata. Returns an empty plan when the function does not match a known type.
 fn build_typed_plan(f: &MFunc, p: &MProgram) -> TypedPlan {
     let layouts = aggregate_layouts(p);
-    let mut plan = TypedPlan { raws: 0, allocs: alloc::collections::BTreeMap::new(), accesses: alloc::collections::BTreeMap::new() };
+    let mut plan = TypedPlan { raws: 0, allocs: alloc::collections::BTreeMap::new(), reg_root: alloc::collections::BTreeMap::new(), param_types: alloc::collections::BTreeMap::new(), ret_type: None, accesses: alloc::collections::BTreeMap::new() };
     if layouts.is_empty() { return plan; }
     // Map every register to its constant i64 value (for `Gep` offsets and `Cast` sources),
     // following `Copy`/integer-`Cast` chains (the MIR lowering may copy a constant into a
@@ -174,11 +184,17 @@ fn build_typed_plan(f: &MFunc, p: &MProgram) -> TypedPlan {
         }
         if !changed { break; }
     }
-    // Allocation roots: registers defined by `Alloc`, and copies of them.
+    // Allocation roots: registers defined by `Alloc`, function parameters (a by-value aggregate
+    // parameter arrives as a pointer word and is field-accessed like an allocation), and direct
+    // call results (aggregate returns), plus copies of any of them.
     let mut alloc_regs: alloc::collections::BTreeMap<VReg, VReg> = alloc::collections::BTreeMap::new();
+    if let Some(b0) = f.blocks.first() {
+        for &pr in &b0.params { alloc_regs.insert(pr, pr); }
+    }
     for b in &f.blocks {
         for ins in &b.insts {
             if let MInst::Call { dst: Some(d), callee: Callee::Runtime(Rt::Alloc), .. } = ins { alloc_regs.insert(*d, *d); }
+            if let MInst::Call { dst: Some(d), callee: Callee::Direct(_), .. } = ins { alloc_regs.entry(*d).or_insert(*d); }
             if let MInst::Copy { dst, src } = ins {
                 if let Some(root) = alloc_regs.get(src).copied() { alloc_regs.insert(*dst, root); }
             }
@@ -287,6 +303,9 @@ fn build_typed_plan(f: &MFunc, p: &MProgram) -> TypedPlan {
         }
         if let (Some(_lay), Some(tname)) = (matched, matched_name.clone()) {
             plan.allocs.insert(*root, tname.clone());
+            for (r, rt) in &alloc_regs {
+                if *rt == *root { plan.reg_root.insert(*r, *root); }
+            }
             for (w, load, val, key) in accs {
                 let lay = &layouts[&tname];
                 let (fty, _off) = match lay.order.get(*w as usize) { Some((_, ty, off)) => (ty.clone(), *off), None => continue };
@@ -296,6 +315,22 @@ fn build_typed_plan(f: &MFunc, p: &MProgram) -> TypedPlan {
                     store_val: if *load { None } else { Some(*val) },
                     store_float_src: if !*load && fty == "double" { float_cast_src.get(val).copied() } else { None },
                 });
+            }
+        }
+    }
+    // Parameter aggregate types: a block-0 parameter register that is a recognised root.
+    if let Some(b0) = f.blocks.first() {
+        for (k, &pr) in b0.params.iter().enumerate() {
+            if let Some(root) = plan.reg_root.get(&pr).copied() {
+                if let Some(t) = plan.allocs.get(&root) { plan.param_types.insert(k, t.clone()); }
+            }
+        }
+    }
+    // Return aggregate type: the returned register aliases a recognised aggregate root.
+    for b in &f.blocks {
+        if let MTerm::Ret { val } = &b.term {
+            if let Some(root) = plan.reg_root.get(val).copied() {
+                if let Some(t) = plan.allocs.get(&root) { plan.ret_type = Some(t.clone()); }
             }
         }
     }
@@ -373,8 +408,15 @@ pub fn compile_llvm(p: &MProgram) -> Result<String, String> {
 fn emit_func(out: &mut String, fi: usize, f: &MFunc, p: &MProgram) -> Result<(), String> {
     let plan = build_typed_plan(f, p);
     let layouts = aggregate_layouts(p);
-    let params: Vec<String> = f.param_tys.iter().enumerate().map(|(i, t)| format!("{} %p{}", ll_ty(*t), i)).collect();
-    out.push_str(&format!("define {} @f{}({}) {{\nentry:\n", ll_ty(f.ret_ty), fi, params.join(", ")));
+    let params: Vec<String> = f.param_tys.iter().enumerate().map(|(i, t)| {
+        if let Some(tn) = plan.param_types.get(&i) {
+            format!("%struct.{} %p{}", ll_safe(tn), i)
+        } else {
+            format!("{} %p{}", ll_ty(*t), i)
+        }
+    }).collect();
+    let ret_ty_str = match &plan.ret_type { Some(tn) => format!("%struct.{}", ll_safe(tn)), None => String::from(ll_ty(f.ret_ty)) };
+    out.push_str(&format!("define {} @f{}({}) {{\nentry:\n", ret_ty_str, fi, params.join(", ")));
     // one alloca slot per register
     for (r, t) in f.regs.iter().enumerate() {
         out.push_str(&format!("  %r{} = alloca {}\n", r, ll_ty(*t)));
@@ -388,9 +430,18 @@ fn emit_func(out: &mut String, fi: usize, f: &MFunc, p: &MProgram) -> Result<(),
         // A freshly allocated aggregate is zero-initialised (matches the runtime `Alloc` arena).
         out.push_str(&format!("  store %struct.{} zeroinitializer, ptr %agg{}\n", safe, root));
     }
-    // copy incoming parameters (`%p<k>`) into their block-0 parameter slots (`%r<pr>`)
+    // copy incoming parameters (`%p<k>`) into their block-0 parameter slots (`%r<pr>`);
+    // a by-value aggregate parameter (`%struct.T`) is spilled into its `%agg` SROA slot and the
+    // slot's address is stored in the i64 word so field access / generic code works uniformly.
     if let Some(b0) = f.blocks.first() {
         for (k, &pr) in b0.params.iter().enumerate() {
+            if let Some(tn) = plan.param_types.get(&k) {
+                let safe = ll_safe(tn);
+                let root = plan.reg_root.get(&pr).copied().unwrap_or(pr);
+                out.push_str(&format!("  store %struct.{safe} %p{k}, ptr %agg{root}\n", safe = safe, k = k, root = root));
+                out.push_str(&format!("  %pptr{k} = ptrtoint ptr %agg{root} to i64\n  store i64 %pptr{k}, ptr %r{pr}\n", k = k, root = root, pr = pr));
+                continue;
+            }
             let ty = ll_ty(f.param_tys.get(k).copied().unwrap_or(MTy::I64));
             out.push_str(&format!("  store {} %p{}, ptr %r{}\n", ty, k, pr));
         }
@@ -402,7 +453,7 @@ fn emit_func(out: &mut String, fi: usize, f: &MFunc, p: &MProgram) -> Result<(),
             if let Some(acc) = plan.accesses.get(&(bi, ii)) {
                 emit_typed_access(out, &plan, &layouts, f, acc, ii);
             } else {
-                emit_inst(out, f, p, ins, ii)?;
+                emit_inst(out, f, p, &plan, ins, ii)?;
             }
         }
         match &b.term {
@@ -422,7 +473,12 @@ fn emit_func(out: &mut String, fi: usize, f: &MFunc, p: &MProgram) -> Result<(),
                 out.push_str(&format!("  br label %bb{}\n", fb));
             }
             MTerm::Ret { val } => {
-                if f.ret_ty == MTy::Unit {
+                if let Some(tn) = &plan.ret_type {
+                    let safe = ll_safe(tn);
+                    let root = plan.reg_root.get(val).copied().unwrap_or(*val);
+                    out.push_str(&format!("  %retagg{} = load %struct.{safe}, ptr %agg{root}\n", bi, safe = safe, root = root));
+                    out.push_str(&format!("  ret %struct.{safe} %retagg{}\n", bi, safe = safe));
+                } else if f.ret_ty == MTy::Unit {
                     out.push_str("  ret void\n");
                 } else {
                     let v = load_reg(out, f, *val, "ret");
@@ -523,7 +579,7 @@ fn emit_typed_access(out: &mut String, plan: &TypedPlan, layouts: &alloc::collec
     let _ = lay;
 }
 
-fn emit_inst(out: &mut String, f: &MFunc, p: &MProgram, ins: &MInst, ii: usize) -> Result<(), String> {
+fn emit_inst(out: &mut String, f: &MFunc, p: &MProgram, plan: &TypedPlan, ins: &MInst, ii: usize) -> Result<(), String> {
     match ins {
         MInst::Const { dst, ty, val } => {
             if is_float(*ty) {
@@ -689,8 +745,24 @@ fn emit_inst(out: &mut String, f: &MFunc, p: &MProgram, ins: &MInst, ii: usize) 
         MInst::Call { dst, callee, args } => match callee {
             Callee::Direct(target) => {
                 let tf = &p.funcs[*target as usize];
+                let tplan = build_typed_plan(tf, p);
                 let mut avs = Vec::new();
                 for (k, &a) in args.iter().enumerate() {
+                    // By-value aggregate argument: the caller's aggregate is passed as `%struct.T`.
+                    if let Some(tn) = tplan.param_types.get(&k) {
+                        let safe = ll_safe(tn);
+                        if let Some(root) = plan.reg_root.get(&a).copied() {
+                            out.push_str(&format!("  %cagg{k}{ii} = load %struct.{safe}, ptr %agg{root}\n", k = k, ii = ii, safe = safe, root = root));
+                            avs.push(format!("%struct.{} %cagg{}{}", safe, k, ii));
+                            continue;
+                        }
+                        if let Some(t2) = plan.allocs.get(&a) {
+                            let s2 = ll_safe(t2);
+                            out.push_str(&format!("  %cagg{k}{ii} = load %struct.{s2}, ptr %agg{a}\n", k = k, ii = ii, s2 = s2, a = a));
+                            avs.push(format!("%struct.{} %cagg{}{}", safe, k, ii));
+                            continue;
+                        }
+                    }
                     let want = tf.param_tys.get(k).copied().unwrap_or(MTy::I64);
                     let r = load_reg(out, f, a, "ca");
                     if is_float(want) && !is_float(reg_ty(f, a)) {
@@ -729,11 +801,17 @@ fn emit_inst(out: &mut String, f: &MFunc, p: &MProgram, ins: &MInst, ii: usize) 
                         }
                     }
                 }
-                let call = format!("call {} @f{}({})", ll_ty(tf.ret_ty), target, avs.join(", "));
+                let call_ret = match &tplan.ret_type { Some(tn) => format!("%struct.{}", ll_safe(tn)), None => String::from(ll_ty(tf.ret_ty)) };
+                let call = format!("call {} @f{}({})", call_ret, target, avs.join(", "));
                 match dst {
                     Some(d) => {
                         out.push_str(&format!("  %cr{} = {}\n", ii, call));
-                        if tf.ret_ty == MTy::Unit { store_reg(out, f, *d, "0"); } else { store_reg(out, f, *d, &format!("%cr{}", ii)); }
+                        if let Some(tn) = &tplan.ret_type {
+                            let safe = ll_safe(tn);
+                            let root = plan.reg_root.get(d).copied().unwrap_or(*d);
+                            out.push_str(&format!("  store %struct.{safe} %cr{ii}, ptr %agg{root}\n", safe = safe, ii = ii, root = root));
+                            out.push_str(&format!("  %crp{ii} = ptrtoint ptr %agg{root} to i64\n  store i64 %crp{ii}, ptr %r{d}\n", ii = ii, root = root, d = d));
+                        } else if tf.ret_ty == MTy::Unit { store_reg(out, f, *d, "0"); } else { store_reg(out, f, *d, &format!("%cr{}", ii)); }
                     }
                     None => out.push_str(&format!("  {}\n", call)),
                 }

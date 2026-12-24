@@ -412,6 +412,100 @@ mod tests {
     }
 
     #[test]
+    fn llvm_cross_function_by_value_aggregate() {
+        // By-value aggregate parameter and return: `sum(P) -> i64` receives `%struct.P` by value
+        // (spilled into its own `%agg` slot and field-accessed with typed GEP), and `make(int)
+        // -> P` returns `%struct.P` by value which the caller stores into its own aggregate slot.
+        // Built as raw MIR with `MProgram::types` metadata (the shape the frontend lowers).
+        use easy_lang_mir::ir::*;
+        let types = alloc::vec![easy_lang_ir::TypeDef {
+            id: 0, name: String::from("P"), kind: easy_lang_ir::TypeKind::Struct,
+            base: None, ifaces: Vec::new(),
+            fields: alloc::vec![
+                (String::from("x"), easy_lang_ir::TyRef::Scalar(Ty::I64)),
+                (String::from("y"), easy_lang_ir::TyRef::Scalar(Ty::I64)),
+            ],
+            methods: Vec::new(), is_ref: true,
+        }];
+        // sum(p: P) -> i64 : load p.x (word 2) + p.y (word 3)
+        let mut sum = MFunc { name: String::from("sum"), param_tys: alloc::vec![MTy::I64], ret_ty: MTy::I64, regs: alloc::vec![MTy::I64; 8], blocks: Vec::new() };
+        // regs: 0=param p, 1=ptr, 2=c2, 3=gep, 4=loadx, 5=c3, 6=gep, 7=loady
+        let mut insts = alloc::vec![
+            MInst::Cast { dst: 1, from: MTy::I64, to: MTy::Ptr, src: 0 },
+            MInst::Const { dst: 2, ty: MTy::I64, val: 2 },
+            MInst::Gep { dst: 3, base: 1, idx: 2, scale: 8 },
+            MInst::Load { dst: 4, ty: MTy::I64, addr: 3 },
+        ];
+        sum.regs.push(MTy::I64);
+        let five = sum.regs.len() as u32; sum.regs.push(MTy::I64);
+        let six = sum.regs.len() as u32; sum.regs.push(MTy::I64);
+        let seven = sum.regs.len() as u32; sum.regs.push(MTy::I64);
+        let p2 = sum.regs.len() as u32; sum.regs.push(MTy::Ptr);
+        insts.push(MInst::Cast { dst: p2, from: MTy::I64, to: MTy::Ptr, src: 0 });
+        insts.push(MInst::Const { dst: five, ty: MTy::I64, val: 3 });
+        insts.push(MInst::Gep { dst: six, base: p2, idx: five, scale: 8 });
+        insts.push(MInst::Load { dst: seven, ty: MTy::I64, addr: six });
+        let r = sum.regs.len() as u32; sum.regs.push(MTy::I64);
+        insts.push(MInst::Bin { dst: r, op: MBin::Add, ty: MTy::I64, a: 4, b: seven });
+        sum.blocks.push(MBlock { params: alloc::vec![0], insts, term: MTerm::Ret { val: r } });
+        // make() -> P : allocate 3 words, store header len=2 at 0 and x=7 at 1, y=8 at 2, return handle
+        let mut mk = MFunc { name: String::from("make"), param_tys: Vec::new(), ret_ty: MTy::I64, regs: alloc::vec![MTy::I64; 20], blocks: Vec::new() };
+        let mut mi = alloc::vec![
+            MInst::Const { dst: 1, ty: MTy::I64, val: 32 },
+            MInst::Call { dst: Some(2), callee: Callee::Runtime(Rt::Alloc), args: alloc::vec![1] },
+            MInst::Cast { dst: 3, from: MTy::I64, to: MTy::Ptr, src: 2 },
+            MInst::Const { dst: 4, ty: MTy::I64, val: 2 },
+            MInst::Store { ty: MTy::I64, addr: 3, val: 4 },
+        ];
+        // field x at word 2
+        mi.push(MInst::Cast { dst: 5, from: MTy::I64, to: MTy::Ptr, src: 2 });
+        mi.push(MInst::Const { dst: 6, ty: MTy::I64, val: 2 });
+        mi.push(MInst::Gep { dst: 7, base: 5, idx: 6, scale: 8 });
+        mi.push(MInst::Const { dst: 8, ty: MTy::I64, val: 7 });
+        mi.push(MInst::Store { ty: MTy::I64, addr: 7, val: 8 });
+        // field y at word 3
+        mi.push(MInst::Cast { dst: 9, from: MTy::I64, to: MTy::Ptr, src: 2 });
+        mi.push(MInst::Const { dst: 10, ty: MTy::I64, val: 3 });
+        mi.push(MInst::Gep { dst: 11, base: 9, idx: 10, scale: 8 });
+        mi.push(MInst::Const { dst: 12, ty: MTy::I64, val: 8 });
+        mi.push(MInst::Store { ty: MTy::I64, addr: 11, val: 12 });
+        mi.push(MInst::Copy { dst: 0, src: 2 });
+        mk.blocks.push(MBlock { params: Vec::new(), insts: mi, term: MTerm::Ret { val: 0 } });
+        // main: p = make(); print(sum(p)); print(p.x)
+        let mut mainf = MFunc { name: String::from("main"), param_tys: Vec::new(), ret_ty: MTy::I64, regs: alloc::vec![MTy::I64; 16], blocks: Vec::new() };
+        let mut ai = alloc::vec![
+            MInst::Call { dst: Some(0), callee: Callee::Direct(2), args: Vec::new() },
+            MInst::Call { dst: Some(1), callee: Callee::Direct(1), args: alloc::vec![0] },
+            MInst::Call { dst: None, callee: Callee::Runtime(Rt::PrintI64), args: alloc::vec![1] },
+        ];
+        // load p.x (word 2)
+        ai.push(MInst::Cast { dst: 2, from: MTy::I64, to: MTy::Ptr, src: 0 });
+        ai.push(MInst::Const { dst: 3, ty: MTy::I64, val: 2 });
+        ai.push(MInst::Gep { dst: 4, base: 2, idx: 3, scale: 8 });
+        ai.push(MInst::Load { dst: 5, ty: MTy::I64, addr: 4 });
+        ai.push(MInst::Call { dst: None, callee: Callee::Runtime(Rt::PrintI64), args: alloc::vec![5] });
+        ai.push(MInst::Const { dst: 6, ty: MTy::I64, val: 0 });
+        mainf.blocks.push(MBlock { params: Vec::new(), insts: ai, term: MTerm::Ret { val: 6 } });
+        let prog = MProgram { funcs: alloc::vec![mainf, sum, mk], entry: 0, globals: Vec::new(), exports: Vec::new(), fields: alloc::vec![String::from("x"), String::from("y")], types, extern_sigs: alloc::collections::BTreeMap::new(), memory: easy_lang_ir::MemoryKind::default(), reg_notes: alloc::collections::BTreeMap::new(), mem_info: alloc::collections::BTreeMap::new(), default_args: alloc::collections::BTreeMap::new() };
+        let ir = crate::mir_llvm::compile_llvm(&prog).expect("llvm by-value aggregate");
+        assert!(ir.contains("define i64 @f0()"), "main signature");
+        assert!(ir.contains("define i64 @f1(%struct.P %p0)"), "sum takes %struct.P by value; IR:\n{}", ir);
+        assert!(ir.contains("define %struct.P @f2()"), "make returns %struct.P by value");
+        assert!(ir.contains("call i64 @f1(%struct.P %cagg0"), "call passes %struct.P by value:\n{}", ir);
+        let dir = format!("/tmp/ebllvm_byval_{}", std::process::id());
+        std::fs::create_dir_all(&dir).unwrap();
+        let ll = format!("{dir}/a.ll");
+        std::fs::write(&ll, &ir).unwrap();
+        let bin = format!("{dir}/a.out");
+        let c = std::process::Command::new("clang").args(["-O1", "-Wno-override-module", &ll, "-o", &bin]).output().unwrap();
+        assert!(c.status.success(), "clang failed on by-value aggregate IR: {}\n{}", String::from_utf8_lossy(&c.stderr), ir);
+        let o = std::process::Command::new(&bin).output().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        let lines: std::vec::Vec<&str> = out.trim().lines().collect();
+        assert_eq!(lines, alloc::vec!["15", "7"], "by-value aggregate call and return: {out:?}");
+    }
+
+    #[test]
     fn llvm_nested_named_aggregate_layout() {
         // Nested named aggregate field: an outer struct `Outer` has a `inner` field typed by a
         // named `Inner` TypeDef (`TyRef::Named(1)`). The typed layout emits `%struct.Outer` with
