@@ -90,6 +90,36 @@ mod tests {
     }
 
     #[test]
+    fn llvm_string_ops() {
+        // print("ab" + "cd" + "!"), print(int_to_str(42)), print(str_to_int("123") + 1), print(abs(-7))
+        let mut f = FnBuilder::new("main", &[]);
+        let a = f.const_str("ab");
+        let b = f.const_str("cd");
+        let c = f.const_str("!");
+        let ab = f.bin(BinOp::Add, a, b);
+        let abc = f.bin(BinOp::Add, ab, c);
+        f.print(abc);
+        let n = f.const_i64(42);
+        let s = f.builtin(easy_lang_ir::B::Str, &[n], Ty::Str);
+        f.print(s);
+        let t = f.const_str("123");
+        let v = f.builtin(easy_lang_ir::B::StrToInt, &[t], Ty::I64);
+        let one = f.const_i64(1);
+        let v2 = f.bin(BinOp::Add, v, one);
+        f.print(v2);
+        let neg = f.const_i64(-7);
+        let av = f.builtin(easy_lang_ir::B::Abs, &[neg], Ty::I64);
+        f.print(av);
+        let z = f.const_i64(0);
+        f.ret(z);
+        let mut pb = ProgramBuilder::new();
+        pb.add(f.finish());
+        let p = pb.build().unwrap();
+        let out = run_via_clang(&p, "strops");
+        assert_eq!(out.trim(), "abcd!\n42\n124\n7", "llvm backend string ops");
+    }
+
+    #[test]
     fn llvm_prints_string_literal() {
         let mut f = FnBuilder::new("main", &[]);
         let s = f.const_str("hello");
