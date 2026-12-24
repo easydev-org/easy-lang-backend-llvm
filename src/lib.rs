@@ -549,6 +549,54 @@ mod tests {
     }
 
     #[test]
+    fn llvm_nested_field_access_chained_gep() {
+        // Nested field access through an inline nested aggregate: `Outer.inner.v` where `inner`
+        // is `Inner { v: i64 }`. The first load yields a handle to the nested aggregate (type
+        // `Inner`, path `[1]`); the subsequent field read lowers as a chained GEP through
+        // `%struct.Outer` field 1 then `%struct.Inner` field 0.
+        use easy_lang_mir::ir::*;
+        let types = alloc::vec![
+            easy_lang_ir::TypeDef { id: 0, name: String::from("Inner"), kind: easy_lang_ir::TypeKind::Struct, base: None, ifaces: Vec::new(),
+                fields: alloc::vec![(String::from("v"), easy_lang_ir::TyRef::Scalar(Ty::I64))], methods: Vec::new(), is_ref: true },
+            easy_lang_ir::TypeDef { id: 1, name: String::from("Outer"), kind: easy_lang_ir::TypeKind::Struct, base: None, ifaces: Vec::new(),
+                fields: alloc::vec![(String::from("tag"), easy_lang_ir::TyRef::Scalar(Ty::I64)), (String::from("inner"), easy_lang_ir::TyRef::Named(0))], methods: Vec::new(), is_ref: true },
+        ];
+        // get(o: Outer): r1 = cast o -> ptr; r2 = const 3 (field 1 + 2); r3 = gep r1,r2; r4 = load r3
+        // (inner handle); r5 = cast r4 -> ptr; r6 = const 2 (field 0 + 2); r7 = gep r5,r6; r8 = load r7; ret r8.
+        let mut getf = MFunc { name: String::from("get"), param_tys: alloc::vec![MTy::I64], ret_ty: MTy::I64, regs: alloc::vec![MTy::I64; 10], blocks: Vec::new() };
+        getf.regs[1] = MTy::Ptr; getf.regs[3] = MTy::Ptr; getf.regs[5] = MTy::Ptr; getf.regs[7] = MTy::Ptr;
+        let insts = alloc::vec![
+            MInst::Cast { dst: 1, from: MTy::I64, to: MTy::Ptr, src: 0 },
+            MInst::Const { dst: 2, ty: MTy::I64, val: 3 },
+            MInst::Gep { dst: 3, base: 1, idx: 2, scale: 8 },
+            MInst::Load { dst: 4, ty: MTy::I64, addr: 3 },
+            MInst::Cast { dst: 5, from: MTy::I64, to: MTy::Ptr, src: 4 },
+            MInst::Const { dst: 6, ty: MTy::I64, val: 2 },
+            MInst::Gep { dst: 7, base: 5, idx: 6, scale: 8 },
+            MInst::Load { dst: 8, ty: MTy::I64, addr: 7 },
+        ];
+        getf.blocks.push(MBlock { params: alloc::vec![0], insts, term: MTerm::Ret { val: 8 } });
+        let mut mainf = MFunc { name: String::from("main"), param_tys: Vec::new(), ret_ty: MTy::I64, regs: alloc::vec![MTy::I64; 2], blocks: Vec::new() };
+        mainf.blocks.push(MBlock { params: Vec::new(), insts: alloc::vec![MInst::Const { dst: 0, ty: MTy::I64, val: 0 }], term: MTerm::Ret { val: 0 } });
+        let mut notes: alloc::collections::BTreeMap<u16, alloc::collections::BTreeMap<u32, String>> = alloc::collections::BTreeMap::new();
+        let mut gn = alloc::collections::BTreeMap::new();
+        gn.insert(0u32, String::from("agg:Outer"));
+        notes.insert(1u16, gn);
+        let prog = MProgram { funcs: alloc::vec![mainf, getf], entry: 0, globals: Vec::new(), exports: Vec::new(), fields: alloc::vec![String::from("tag"), String::from("inner"), String::from("v")], types, extern_sigs: alloc::collections::BTreeMap::new(), memory: easy_lang_ir::MemoryKind::default(), reg_notes: notes, mem_info: alloc::collections::BTreeMap::new(), default_args: alloc::collections::BTreeMap::new(), type_fields: alloc::collections::BTreeMap::new() };
+        let ir = crate::mir_llvm::compile_llvm(&prog).expect("llvm nested field access");
+        assert!(ir.contains("define i64 @f1(%struct.Outer %p0)"), "outer aggregate passed by value; IR:\n{}", ir);
+        assert!(ir.contains("getelementptr inbounds %struct.Outer, ptr %agg0, i32 0, i32 1"), "first level GEP selects inner (field 1); IR:\n{}", ir);
+        assert!(ir.contains("getelementptr inbounds %struct.Inner, ptr %sfp7_0, i32 0, i32 0"), "second level GEP selects Inner.v (field 0); IR:\n{}", ir);
+        let dir = format!("/tmp/ebllvm_nestfield_{}", std::process::id());
+        std::fs::create_dir_all(&dir).unwrap();
+        let ll = format!("{dir}/a.ll");
+        std::fs::write(&ll, &ir).unwrap();
+        let bin = format!("{dir}/a.out");
+        let c = std::process::Command::new("clang").args(["-O1", "-Wno-override-module", &ll, "-o", &bin]).output().unwrap();
+        assert!(c.status.success(), "clang failed on nested field IR: {}\n{}", String::from_utf8_lossy(&c.stderr), ir);
+    }
+
+    #[test]
     fn llvm_nested_named_aggregate_layout() {
         // Nested named aggregate field: an outer struct `Outer` has a `inner` field typed by a
         // named `Inner` TypeDef (`TyRef::Named(1)`). The typed layout emits `%struct.Outer` with

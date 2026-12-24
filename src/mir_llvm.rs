@@ -405,23 +405,83 @@ fn build_typed_plan(f: &MFunc, p: &MProgram, fi: usize) -> TypedPlan {
                 }
                 if !changed { break; }
             }
-            for (bi, b) in f.blocks.iter().enumerate() {
-                for (ii, ins) in b.insts.iter().enumerate() {
-                    if plan.accesses.contains_key(&(bi, ii)) { continue; }
-                    let (addr, load, val) = match ins {
-                        MInst::Load { dst, addr, .. } => (*addr, true, *dst),
-                        MInst::Store { addr, val, .. } => (*addr, false, *val),
-                        _ => continue,
-                    };
-                    let Some((gb, fidx)) = geps.get(&addr).copied() else { continue };
-                    let Some(tn) = base_note.get(&gb).cloned() else { continue };
-                    let Some(lay) = layouts.get(&tn) else { continue };
-                    let Some((_, fty, _)) = lay.order.get(fidx as usize) else { continue };
-                    let root = plan.reg_root.get(&gb).copied().unwrap_or(gb);
-                    plan.allocs.entry(root).or_insert_with(|| tn.clone());
-                    plan.reg_root.entry(gb).or_insert(root);
-                    plan.accesses.insert((bi, ii), TypedAccess::direct(root, tn, fidx, fty.clone(), if load { Some(val) } else { None }, if load { None } else { Some(val) }, None));
+            // Aggregate handle per register: (root aggregate register, root type name, nested
+            // field path). Seeds are the noted aggregate registers (`agg:T` at path []); a Load
+            // from a field whose layout type is a nested `%struct.N` yields a handle with the SAME
+            // root and root type whose path is the parent's path + field, so a subsequent field
+            // read lowers as a chained GEP from the root aggregate (`Outer.inner.v`).
+            let mut reg_ty_path: alloc::collections::BTreeMap<VReg, (VReg, String, alloc::vec::Vec<u32>)> = alloc::collections::BTreeMap::new();
+            for (r, t) in &agg_notes {
+                let root = plan.reg_root.get(r).copied().unwrap_or(*r);
+                reg_ty_path.insert(*r, (root, t.clone(), alloc::vec::Vec::new()));
+            }
+            for _pass in 0..4 {
+                let mut changed = false;
+                // Propagate handle type through Cast/Copy chains.
+                let mut hp = reg_ty_path.clone();
+                for _ in 0..6 {
+                    let mut ch = false;
+                    for bb in &f.blocks {
+                        for ins in &bb.insts {
+                            if let MInst::Cast { dst, src, .. } | MInst::Copy { dst, src } = ins {
+                                if let Some(v) = hp.get(src).cloned() { if hp.insert(*dst, v).is_none() { ch = true; } }
+                            }
+                        }
+                    }
+                    if !ch { break; }
                 }
+                for (bi, b) in f.blocks.iter().enumerate() {
+                    for (ii, ins) in b.insts.iter().enumerate() {
+                        let (addr, load, val, dst) = match ins {
+                            MInst::Load { dst, addr, .. } => (*addr, true, *dst, Some(*dst)),
+                            MInst::Store { addr, val, .. } => (*addr, false, *val, None),
+                            _ => continue,
+                        };
+                        // Already-lowered access (detected by the structural raw-access pass): if it
+                        // loads a nested inline aggregate, seed the handle for the following nested
+                        // field accesses.
+                        if let Some(acc) = plan.accesses.get(&(bi, ii)) {
+                            if let (Some(d), Some(nm)) = (dst, acc.fty.strip_prefix("%struct.")) {
+                                if load {
+                                    let root = plan.reg_root.get(&acc.raw).copied().unwrap_or(acc.raw);
+                                    let root_ty = plan.allocs.get(&root).cloned().unwrap_or_else(|| acc.ty.clone());
+                                    if reg_ty_path.insert(d, (root, root_ty, acc.path.clone())).is_none() { changed = true; }
+                                }
+                            }
+                            continue;
+                        }
+                        let Some((gb, fidx)) = geps.get(&addr).copied() else { continue };
+                        let Some((root, root_ty, parent_path)) = hp.get(&gb).cloned() else { continue };
+                        // Current struct type at this handle's path: root type when the path is
+                        // empty, else walk the nested field types along the path.
+                        let mut cur_ty = root_ty.clone();
+                        for &pf in &parent_path {
+                            let Some(lay) = layouts.get(&cur_ty) else { cur_ty = String::new(); break };
+                            match lay.order.get(pf as usize).and_then(|(_, t, _)| t.strip_prefix("%struct.")) {
+                                Some(nm) => cur_ty = String::from(nm),
+                                None => { cur_ty = String::new(); break; }
+                            }
+                        }
+                        if cur_ty.is_empty() { continue; }
+                        let Some(lay) = layouts.get(&cur_ty) else { continue };
+                        let Some((_, fty, _)) = lay.order.get(fidx as usize) else { continue };
+                        plan.allocs.entry(root).or_insert_with(|| root_ty.clone());
+                        plan.reg_root.entry(gb).or_insert(root);
+                        let mut path = parent_path.clone();
+                        path.push(fidx);
+                        let acc = TypedAccess { raw: root, ty: root_ty.clone(), field: fidx, fty: fty.clone(),
+                            val: if load { Some(val) } else { None },
+                            store_val: if load { None } else { Some(val) },
+                            store_float_src: None, path: path.clone() };
+                        plan.accesses.insert((bi, ii), acc);
+                        if let (Some(d), Some(_nm)) = (dst, fty.strip_prefix("%struct.")) {
+                            // The loaded handle refers to the nested inline aggregate at `path`,
+                            // still rooted at the outer aggregate.
+                            if load && reg_ty_path.insert(d, (root, root_ty.clone(), path)).is_none() { changed = true; }
+                        }
+                    }
+                }
+                if !changed { break; }
             }
         }
     }
