@@ -414,10 +414,24 @@ fn build_typed_plan(f: &MFunc, p: &MProgram, fi: usize) -> TypedPlan {
             // root and root type whose path is the parent's path + field, so a subsequent field
             // read lowers as a chained GEP from the root aggregate (`Outer.inner.v`).
             let mut reg_ty_path: alloc::collections::BTreeMap<VReg, (VReg, String, alloc::vec::Vec<u32>)> = alloc::collections::BTreeMap::new();
+            // Genuine aggregate roots: block-0 parameters, `Alloc` results and direct-call results.
+            let mut genuine_roots: alloc::collections::BTreeSet<VReg> = alloc::collections::BTreeSet::new();
+            if let Some(b0) = f.blocks.first() { for &pr in &b0.params { genuine_roots.insert(pr); } }
+            for bb in &f.blocks {
+                for ins in &bb.insts {
+                    if let MInst::Call { dst: Some(d), callee: Callee::Runtime(Rt::Alloc), .. } = ins { genuine_roots.insert(*d); }
+                    if let MInst::Call { dst: Some(d), callee: Callee::Direct(_), .. } = ins { genuine_roots.insert(*d); }
+                }
+            }
             for (r, t) in &agg_notes {
                 let root = plan.reg_root.get(r).copied().unwrap_or(*r);
                 reg_ty_path.insert(*r, (root, t.clone(), alloc::vec::Vec::new()));
             }
+            // An `agg:<T>` note on a register that does not hold an aggregate root (e.g. the
+            // handle of a nested aggregate field loaded from `o.inner`) is only a type hint: it
+            // names the field's type, not a storage location. Such self-rooted seeds are replaced
+            // once the register is traced to its real (root aggregate, nested field path).
+            let is_self_seed = |reg: VReg, e: &(VReg, String, alloc::vec::Vec<u32>)| e.0 == reg && e.2.is_empty();
             for _pass in 0..4 {
                 let mut changed = false;
                 // Propagate handle type through Cast/Copy chains.
@@ -427,7 +441,10 @@ fn build_typed_plan(f: &MFunc, p: &MProgram, fi: usize) -> TypedPlan {
                     for bb in &f.blocks {
                         for ins in &bb.insts {
                             if let MInst::Cast { dst, src, .. } | MInst::Copy { dst, src } = ins {
-                                if let Some(v) = hp.get(src).cloned() { if hp.insert(*dst, v).is_none() { ch = true; } }
+                                if let Some(v) = hp.get(src).cloned() {
+                                    let replace = hp.get(dst).map(|cur| is_self_seed(*dst, cur)).unwrap_or(true);
+                                    if replace { hp.insert(*dst, v); ch = true; }
+                                }
                             }
                         }
                     }
@@ -440,18 +457,18 @@ fn build_typed_plan(f: &MFunc, p: &MProgram, fi: usize) -> TypedPlan {
                             MInst::Store { addr, val, .. } => (*addr, false, *val, None),
                             _ => continue,
                         };
-                        // Already-lowered access (detected by the structural raw-access pass): if it
-                        // loads a nested inline aggregate, seed the handle for the following nested
-                        // field accesses.
-                        if let Some(acc) = plan.accesses.get(&(bi, ii)) {
-                            if let (Some(d), Some(nm)) = (dst, acc.fty.strip_prefix("%struct.")) {
+                        let existing = plan.accesses.get(&(bi, ii)).cloned();
+                        // Already-lowered access: if it loads a nested inline aggregate, seed the
+                        // handle for the following nested field accesses.
+                        if let Some(acc) = &existing {
+                            if let (Some(d), Some(_nm)) = (dst, acc.fty.strip_prefix("%struct.")) {
                                 if load {
                                     let root = plan.reg_root.get(&acc.raw).copied().unwrap_or(acc.raw);
                                     let root_ty = plan.allocs.get(&root).cloned().unwrap_or_else(|| acc.ty.clone());
-                                    if reg_ty_path.insert(d, (root, root_ty, acc.path.clone())).is_none() { changed = true; }
+                                    let replace = reg_ty_path.get(&d).map(|cur| is_self_seed(d, cur) || !(cur.0 == root && cur.2 == acc.path)).unwrap_or(true);
+                                    if replace { reg_ty_path.insert(d, (root, root_ty, acc.path.clone())); changed = true; }
                                 }
                             }
-                            continue;
                         }
                         let Some((gb, fidx)) = geps.get(&addr).copied() else { continue };
                         let Some((root, root_ty, parent_path)) = hp.get(&gb).cloned() else { continue };
@@ -467,11 +484,28 @@ fn build_typed_plan(f: &MFunc, p: &MProgram, fi: usize) -> TypedPlan {
                         }
                         if cur_ty.is_empty() { continue; }
                         let Some(lay) = layouts.get(&cur_ty) else { continue };
+                        // The MIR Gep offset indexes the program's flattened field table; map it to
+                        // the local field index within the current struct type by field name.
+                        let gname = p.fields.get(fidx as usize);
+                        let local_fidx = match gname {
+                            Some(n) => {
+                                if lay.order.get(fidx as usize).map(|(ln, _, _)| ln == n).unwrap_or(false) { fidx }
+                                else { lay.order.iter().position(|(ln, _, _)| ln == n).map(|i| i as u32).unwrap_or(fidx) }
+                            }
+                            None => fidx,
+                        };
+                        let fidx = local_fidx;
                         let Some((_, fty, _)) = lay.order.get(fidx as usize) else { continue };
                         plan.allocs.entry(root).or_insert_with(|| root_ty.clone());
                         plan.reg_root.entry(gb).or_insert(root);
                         let mut path = parent_path.clone();
                         path.push(fidx);
+                        if let Some(ex) = &existing {
+                            if ex.raw == root && ex.ty == root_ty && ex.path == path && ex.fty == *fty { continue; }
+                            // Prefer the structural access when its root is a genuine aggregate
+                            // root and the handle-map candidate is not (a stale note-derived alias).
+                            if genuine_roots.contains(&ex.raw) && !genuine_roots.contains(&root) { continue; }
+                        }
                         let mut acc = TypedAccess { raw: root, ty: root_ty.clone(), field: fidx, fty: fty.clone(),
                             val: if load { Some(val) } else { None },
                             store_val: if load { None } else { Some(val) },
@@ -489,12 +523,46 @@ fn build_typed_plan(f: &MFunc, p: &MProgram, fi: usize) -> TypedPlan {
                         plan.accesses.insert((bi, ii), acc);
                         if let (Some(d), Some(_nm)) = (dst, fty.strip_prefix("%struct.")) {
                             // The loaded handle refers to the nested inline aggregate at `path`,
-                            // still rooted at the outer aggregate.
-                            if load && reg_ty_path.insert(d, (root, root_ty.clone(), path)).is_none() { changed = true; }
+                            // still rooted at the outer aggregate; this overrides any note-derived
+                            // `agg:` entry for the same register (the note only named the field's
+                            // type, not where it lives).
+                            if load {
+                                let replace = reg_ty_path.get(&d).map(|cur| is_self_seed(d, cur) || !(cur.0 == root && cur.2 == path)).unwrap_or(true);
+                                if replace { reg_ty_path.insert(d, (root, root_ty.clone(), path)); changed = true; }
+                            }
                         }
                     }
                 }
                 if !changed { break; }
+            }
+        }
+    }
+    // Drop `%agg` slots created from type-only notes on nested-field handle registers: the
+    // storage lives inside the enclosing aggregate, so the handle must not get its own copy.
+    {
+        let mut nested_handles: alloc::collections::BTreeSet<VReg> = alloc::collections::BTreeSet::new();
+        for acc in plan.accesses.values() {
+            if acc.fty.starts_with("%struct.") {
+                if let Some(d) = acc.val { nested_handles.insert(d); }
+            }
+        }
+        for _ in 0..6 {
+            for bb in &f.blocks {
+                for ins in &bb.insts {
+                    if let MInst::Cast { dst, src, .. } | MInst::Copy { dst, src } = ins {
+                        if nested_handles.contains(src) { nested_handles.insert(*dst); }
+                    }
+                }
+            }
+        }
+        for r in nested_handles {
+            // A register with its own aggregate allocation / parameter / call result is genuine;
+            // only drop pure handle aliases.
+            let own = p.reg_notes.get(&(fi as u16)).and_then(|n| n.get(&r as &u32)).map(|s| s.starts_with("agg:")).unwrap_or(false);
+            let genuine = f.blocks.first().map(|b| b.params.contains(&r)).unwrap_or(false)
+                || f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, MInst::Call { dst: Some(d), .. } if *d == r && matches!(i, MInst::Call { callee: Callee::Runtime(Rt::Alloc), .. } | MInst::Call { callee: Callee::Direct(_), .. }))));
+            if own && !genuine {
+                plan.allocs.remove(&r);
             }
         }
     }
@@ -536,9 +604,26 @@ fn build_typed_plan(f: &MFunc, p: &MProgram, fi: usize) -> TypedPlan {
         // Local aggregate variables / temporaries noted `agg:<Type>`: give each its own `%agg`
         // SROA slot and root mapping so call-site passing, return and generic code see a typed
         // aggregate (the register still holds the slot's address word).
+        // Skip registers that the handle analysis already located inside an enclosing aggregate
+        // (values loaded from nested inline aggregate fields and their Cast/Copy aliases).
+        let mut located: alloc::collections::BTreeSet<VReg> = plan.reg_root.iter().filter_map(|(r, root)| if r != root { Some(*r) } else { None }).collect();
+        for acc in plan.accesses.values() {
+            if acc.fty.starts_with("%struct.") {
+                if let Some(d) = acc.val { located.insert(d); }
+            }
+        }
+        for _ in 0..6 {
+            for bb in &f.blocks {
+                for ins in &bb.insts {
+                    if let MInst::Cast { dst, src, .. } | MInst::Copy { dst, src } = ins {
+                        if located.contains(src) { located.insert(*dst); }
+                    }
+                }
+            }
+        }
         for (&reg, note) in notes {
             if let Some(tn) = note.strip_prefix("agg:") {
-                if layouts.contains_key(tn) {
+                if layouts.contains_key(tn) && !located.contains(&reg) {
                     plan.allocs.entry(reg).or_insert_with(|| String::from(tn));
                     plan.reg_root.entry(reg).or_insert(reg);
                 }
@@ -812,11 +897,12 @@ fn emit_typed_access(out: &mut String, plan: &TypedPlan, layouts: &alloc::collec
                 out.push_str(&format!("  %sfl{i} = load {fty}, ptr %sfp{i}\n  %sfe{i} = {ext} %sfl{i} to i64\n  store i64 %sfe{i}, ptr %r{dst}\n", i = ii, fty = fty, ext = ext, dst = dst));
             } else if fty.ends_with('*') || fty == "ptr" {
                 out.push_str(&format!("  %sfl{i} = load ptr, ptr %sfp{i}\n  %sfi{i} = ptrtoint ptr %sfl{i} to i64\n  store i64 %sfi{i}, ptr %r{dst}\n", i = ii, dst = dst));
-            } else if let Some(nm) = fty.strip_prefix("%struct.") {
-                // Nested inline aggregate loaded as a value: spill it into a temporary slot and
-                // yield the slot address as the i64 handle word (matching the runtime layout
-                // where a nested aggregate reference is pointer-word).
-                out.push_str(&format!("  %sfl{i} = load {fty}, ptr %sfp{i}\n  %sfa{i} = alloca {fty}\n  store {fty} %sfl{i}, ptr %sfa{i}\n  %sfi{i} = ptrtoint ptr %sfa{i} to i64\n  store i64 %sfi{i}, ptr %r{dst}\n", i = ii, fty = fty, dst = dst));
+            } else if fty.starts_with("%struct.") {
+                // Nested inline aggregate handle: yield the address of the nested field inside the
+                // enclosing `%struct.T` value (no copy), so subsequent field reads/writes on the
+                // handle alias the parent aggregate and unify with the frontend's pointer-word
+                // `ObjGet` model (the pointer word refers into the by-value aggregate layout).
+                out.push_str(&format!("  %sfi{i} = ptrtoint ptr %sfp{i} to i64\n  store i64 %sfi{i}, ptr %r{dst}\n", i = ii, dst = dst));
             } else {
                 out.push_str(&format!("  %sfl{i} = load {fty}, ptr %sfp{i}\n  store {fty} %sfl{i}, ptr %r{dst}\n", i = ii, fty = fty, dst = dst));
             }
@@ -1189,10 +1275,13 @@ fn emit_rt(out: &mut String, f: &MFunc, _p: &MProgram, rt: Rt, dst: &Option<VReg
             // subset, and callers zero what they need via Memset).
             let a = args.first().copied().ok_or_else(|| String::from("mir_llvm: Alloc arity"))?;
             let sz = load_reg(out, f, a, "as");
-            out.push_str(&format!("  %al{} = load i64, ptr @__bump\n  %ar{} = add i64 %al{}, 7\n  %ar2{} = and i64 %ar{}, -8\n  %an{} = add i64 %ar2{}, {}\n  store i64 %an{}, ptr @__bump\n", ii, ii, ii, ii, ii, ii, ii, sz, ii));
+            // Unique SSA names per allocation site (multiple `Alloc`s may occur in one block;
+            // `ii` alone collides when a prior allocation's `ii` repeats after a sequence).
+            let uid = next_id();
+            out.push_str(&format!("  %al{uid} = load i64, ptr @__bump\n  %ar{uid} = add i64 %al{uid}, 7\n  %ar2{uid} = and i64 %ar{uid}, -8\n  %an{uid} = add i64 %ar2{uid}, {sz}\n  store i64 %an{uid}, ptr @__bump\n", uid = uid, sz = sz));
             // `ar` is the address (relative to the arena base)
-            out.push_str(&format!("  %ab{} = ptrtoint ptr @__arena to i64\n  %aa{} = add i64 %ab{}, %ar2{}\n", ii, ii, ii, ii));
-            if let Some(d) = dst { store_reg(out, f, *d, &format!("%aa{}", ii)); }
+            out.push_str(&format!("  %ab{uid} = ptrtoint ptr @__arena to i64\n  %aa{uid} = add i64 %ab{uid}, %ar2{uid}\n", uid = uid));
+            if let Some(d) = dst { store_reg(out, f, *d, &format!("%aa{}", uid)); }
         }
         Rt::Free | Rt::Retain | Rt::Release | Rt::GcRoot | Rt::GcUnroot | Rt::GcWriteBarrier | Rt::Tick | Rt::GcCompact => ret0(out, dst),
         Rt::Memcpy => {
